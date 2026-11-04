@@ -23,6 +23,14 @@ const createEmptyIndex = (): CloudAudioIndex => ({
 let index = createEmptyIndex();
 let indexedUserId = '';
 let pendingRefresh: Promise<void> | null = null;
+/**
+ * 上次索引刷新失败的时间戳。云盘接口偶发失败(token 过期、网络抖动、服务端 5xx)
+ * 后若不退避,getCloudAudioSourceForSong 的每次调用都会重新从头分页拉取整个
+ * 云盘列表——该函数挂在每次音源解析的路径上,等于让点歌热路径持续承受
+ * N 个串行 HTTP 请求。失败后短时间内不再自动重试,期间按无云盘匹配继续走曲库。
+ */
+let lastRefreshFailedAt = 0;
+const REFRESH_FAILURE_BACKOFF_MS = 60_000;
 
 const normalizePositiveId = (value: unknown): string => {
   const text = String(value ?? '').trim();
@@ -78,6 +86,7 @@ export const clearCloudAudioIndex = () => {
   index = createEmptyIndex();
   indexedUserId = '';
   pendingRefresh = null;
+  lastRefreshFailedAt = 0;
 };
 
 export const refreshCloudAudioIndex = async (force = false): Promise<void> => {
@@ -90,6 +99,8 @@ export const refreshCloudAudioIndex = async (force = false): Promise<void> => {
 
   if (pendingRefresh) return pendingRefresh;
   if (!force && indexedUserId === userId) return;
+  // 失败退避:近期刷新失败时跳过自动重建(force 调用不受限)
+  if (!force && Date.now() - lastRefreshFailedAt < REFRESH_FAILURE_BACKOFF_MS) return;
 
   pendingRefresh = (async () => {
     const nextIndex = createEmptyIndex();
@@ -109,7 +120,9 @@ export const refreshCloudAudioIndex = async (force = false): Promise<void> => {
 
       index = nextIndex;
       indexedUserId = userId;
+      lastRefreshFailedAt = 0;
     } catch (error) {
+      lastRefreshFailedAt = Date.now();
       logger.warn('CloudAudioIndex', 'Refresh cloud audio index failed:', error);
     } finally {
       pendingRefresh = null;

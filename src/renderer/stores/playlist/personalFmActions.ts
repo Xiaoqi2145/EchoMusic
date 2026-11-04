@@ -45,6 +45,37 @@ const rememberOnce = (ledger: WeakMap<object, Set<string>>, store: object, key: 
   return true;
 };
 
+/**
+ * 私人 FM 队列的历史窗口上限。FM 消费流程会把播过的歌永久留在队列头部，
+ * 长会话（数小时连续收听）下队列单调增长，抬高每次切歌的全表扫描与整队
+ * 替换成本。只裁剪当前曲目之前的历史，当前曲目与未播内容不受影响。
+ */
+const PERSONAL_FM_QUEUE_MAX_ENTRIES = 120;
+
+type PersonalFmQueueMutator = {
+  persistQueueItemRemovalToStorage: (queue: PlaybackQueueState, songId: string | number) => void;
+};
+
+const trimPersonalFmQueueHistory = (
+  store: PersonalFmQueueMutator,
+  queue: PlaybackQueueState,
+) => {
+  const songs = queue.songs;
+  if (songs.length <= PERSONAL_FM_QUEUE_MAX_ENTRIES) return;
+  const currentId = String(queue.currentTrackId ?? '');
+  const currentIndex = songs.findIndex((song) => String(song.id) === currentId);
+  // 定位不到当前曲目时不裁剪，避免误删未播内容
+  if (!currentId || currentIndex < 0) return;
+  const excess = songs.length - PERSONAL_FM_QUEUE_MAX_ENTRIES;
+  const removeCount = Math.min(excess, currentIndex);
+  if (removeCount <= 0) return;
+  const removed = songs.slice(0, removeCount);
+  queue.songs = toRawSongList(songs.slice(removeCount));
+  removed.forEach((song) => {
+    store.persistQueueItemRemovalToStorage(queue, song.id);
+  });
+};
+
 type PersonalFmStoreShape = {
   activeQueueId: string;
   ensurePlaybackQueue: (
@@ -68,6 +99,7 @@ type PersonalFmStoreShape = {
   playbackQueues: PlaybackQueueState[];
   persistPersonalFmPreferences: () => void;
   persistQueueAppendToStorage: (queue: PlaybackQueueState, songs: Song[]) => void;
+  persistQueueItemRemovalToStorage: (queue: PlaybackQueueState, songId: string | number) => void;
   removePersonalFmQueue: (options?: { preserveBuffer?: boolean }) => void;
   reportPersonalFmFeedback: (action: PersonalFmAction, track?: Song | null) => Promise<number>;
   syncLegacyPlaybackState: () => void;
@@ -194,6 +226,8 @@ export const personalFmActions = {
     const appended = appendQueueSong(queue, candidate.track);
     this.activeQueueId = queue.id;
     queue.currentTrackId = String(candidate.track.id);
+    // 当前曲目已确定，先裁掉它之前的已播历史，再落库长度
+    trimPersonalFmQueueHistory(this, queue);
     queue.songCount = queue.songs.length;
     queue.updatedAt = Date.now();
     this.syncLegacyPlaybackState();
@@ -541,6 +575,7 @@ export const personalFmActions = {
     if (!queue.songs.some((item) => resolveSongQueueKey(item) === targetKey)) {
       queue.songs = toRawSongList([...queue.songs, song]);
     }
+    trimPersonalFmQueueHistory(this, queue);
     queue.songCount = queue.songs.length;
     this.activeQueueId = queue.id;
     queue.updatedAt = Date.now();
@@ -599,6 +634,7 @@ export const personalFmActions = {
       this.personalFmBuffer = toRawSongList(rest);
       if (!nextSong) break;
       const appended = appendQueueSong(queue, nextSong);
+      trimPersonalFmQueueHistory(this, queue);
       queue.songCount = queue.songs.length;
       this.activeQueueId = queue.id;
       queue.updatedAt = Date.now();

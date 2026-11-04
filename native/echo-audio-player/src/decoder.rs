@@ -822,6 +822,25 @@ fn disarm_matching_runner(
     }
 }
 
+/// Packet-cache stats change on every decoded frame; publishing each change
+/// floods the unbounded event channel (tens of events per second for hours).
+/// State transitions (EOF, errors, seeks, transition hand-offs) still publish
+/// immediately below.
+const PACKET_CACHE_STATS_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+fn publish_packet_cache_stats_throttled(
+    data: &DecoderData,
+    shared: &SharedAudio,
+    last_publish: &mut Instant,
+) {
+    let now = Instant::now();
+    if now.duration_since(*last_publish) < PACKET_CACHE_STATS_MIN_INTERVAL {
+        return;
+    }
+    *last_publish = now;
+    data.publish_packet_cache_stats(shared);
+}
+
 fn decode_worker_loop(
     mut data: DecoderData,
     shared: Arc<SharedAudio>,
@@ -830,6 +849,7 @@ fn decode_worker_loop(
 ) -> Option<DecoderData> {
     shared.bind_interrupt(data.interrupt.clone());
     let mut produced_frames = 0u64;
+    let mut last_stats_publish = Instant::now();
     let mut state = WorkerState::new(shared.position_secs(), shared.current_track_seq());
 
     loop {
@@ -846,7 +866,7 @@ fn decode_worker_loop(
         if activate_pending_source_switch(&mut data, &shared, &mut state) {
             produced_frames = 0;
         }
-        data.publish_packet_cache_stats(&shared);
+        publish_packet_cache_stats_throttled(&data, &shared, &mut last_stats_publish);
         if shared.should_stop_decoding() {
             return (!shared.stop.load(Ordering::Acquire)).then_some(data);
         }
@@ -978,7 +998,7 @@ fn decode_worker_loop(
                     if !align_switched_chunk(&mut chunk, &mut data.discard_before_secs) {
                         continue;
                     }
-                    data.publish_packet_cache_stats(&shared);
+                    publish_packet_cache_stats_throttled(&data, &shared, &mut last_stats_publish);
                     if !shared.is_decode_generation_current(generation) {
                         continue;
                     }

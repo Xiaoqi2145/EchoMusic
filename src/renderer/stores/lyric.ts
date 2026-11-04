@@ -637,6 +637,34 @@ const rememberLyricResult = (key: string, value: CachedLyricResult) => {
   }
 };
 
+const CANDIDATE_CACHE_LIMIT = 32;
+
+/**
+ * candidateDetailMap / candidatePreviewMap 以“每首歌唯一”的候选为键，自动播放链路
+ * 每首歌都会写入一条完整歌词详情与逐字解析结果（深响应式大对象）。若不设上限，
+ * 长会话会累积数十至上百 MB 常驻对象，GC 压力随之线性上升。写入后按插入序淘汰
+ * 最旧条目，保持与 lyricResultCache 一致的有界语义。
+ */
+const rememberCandidateCacheEntry = (
+  previewMap: Record<string, ParsedLyricPreview | null>,
+  detailMap: Record<string, LyricDetailResponse | null>,
+  key: string,
+  preview: ParsedLyricPreview | null,
+  detail: LyricDetailResponse | null,
+) => {
+  if (!key) return;
+  previewMap[key] = preview;
+  detailMap[key] = detail;
+  const trimOldest = (map: Record<string, unknown>) => {
+    const keys = Object.keys(map);
+    for (let index = 0; index < keys.length - CANDIDATE_CACHE_LIMIT; index++) {
+      delete map[keys[index]];
+    }
+  };
+  trimOldest(previewMap);
+  trimOldest(detailMap);
+};
+
 const shouldPreferPluginLyric = (track?: Song): boolean => {
   const source = String(track?.source ?? '')
     .trim()
@@ -943,14 +971,24 @@ export const useLyricStore = defineStore('lyric', {
             await getLyric(String(candidate.id), String(candidate.accesskey)),
           );
           if (!lyricData) {
-            this.candidateDetailMap[key] = null;
-            this.candidatePreviewMap[key] = null;
+            rememberCandidateCacheEntry(
+              this.candidatePreviewMap,
+              this.candidateDetailMap,
+              key,
+              null,
+              null,
+            );
             return null;
           }
 
           const parsed = parseLyricDetailPayload(lyricData);
-          this.candidateDetailMap[key] = lyricData;
-          this.candidatePreviewMap[key] = parsed;
+          rememberCandidateCacheEntry(
+            this.candidatePreviewMap,
+            this.candidateDetailMap,
+            key,
+            parsed,
+            lyricData,
+          );
           return { detail: lyricData, parsed };
         } finally {
           inflightCandidateDetailMap.delete(key);
@@ -970,8 +1008,13 @@ export const useLyricStore = defineStore('lyric', {
             logger.warn('LyricStore', 'Resolve lyric candidate failed', error, {
               key: getLyricCandidateKey(candidate),
             });
-            this.candidateDetailMap[getLyricCandidateKey(candidate)] = null;
-            this.candidatePreviewMap[getLyricCandidateKey(candidate)] = null;
+            rememberCandidateCacheEntry(
+              this.candidatePreviewMap,
+              this.candidateDetailMap,
+              getLyricCandidateKey(candidate),
+              null,
+              null,
+            );
             return null;
           }),
         ),
