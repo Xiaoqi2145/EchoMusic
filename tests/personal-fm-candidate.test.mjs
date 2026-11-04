@@ -235,3 +235,70 @@ test('advance and like feedback forward cur_mark; like is limited to the current
   });
   assert.equal(requests.length, 2);
 });
+
+test('long FM sessions trim only played history ahead of the current track', async () => {
+  const songs = Array.from({ length: 150 }, (_, index) => ({
+    id: `s${index}`,
+    hash: `s${index}`,
+    duration: 100,
+  }));
+  const { store, removed } = createFmStore({
+    queue: {
+      id: constants.PERSONAL_FM_QUEUE_ID,
+      songs,
+      currentTrackId: 's100',
+      queuedNextTrackIds: [],
+      playbackRevision: 0,
+      meta: {},
+    },
+    buffer: [{ id: 'fresh', hash: 'fresh', duration: 100 }],
+  });
+
+  const next = await store.consumeNextPersonalFmTrack();
+  assert.equal(next.id, 'fresh');
+
+  // The queue is bounded, and the trim removed exactly the 31 played tracks
+  // that precede the current one (151 - 120).
+  assert.equal(store.activeQueue.songs.length, 120);
+  assert.equal(removed.length, 31);
+  assert.deepEqual(
+    removed,
+    songs.slice(0, 31).map((song) => song.id),
+  );
+
+  const ids = store.activeQueue.songs.map((song) => song.id);
+  assert.equal(ids[0], 's31');
+  // The current track and everything after it survive; the new track is kept.
+  assert.ok(ids.includes('s100'));
+  assert.equal(ids[ids.length - 1], 'fresh');
+  assert.deepEqual(
+    ids,
+    [...songs.slice(31).map((song) => song.id), 'fresh'],
+  );
+});
+
+test('FM trim never drops unplayed content when the current track is unknown', async () => {
+  const songs = Array.from({ length: 150 }, (_, index) => ({
+    id: `s${index}`,
+    hash: `s${index}`,
+    duration: 100,
+  }));
+  const { store, removed } = createFmStore({
+    queue: {
+      id: constants.PERSONAL_FM_QUEUE_ID,
+      songs,
+      currentTrackId: 'not-in-queue',
+      queuedNextTrackIds: [],
+      playbackRevision: 0,
+      meta: {},
+    },
+    buffer: [{ id: 'fresh', hash: 'fresh', duration: 100 }],
+  });
+
+  await store.consumeNextPersonalFmTrack();
+
+  // Without a locatable current track the history boundary is unknown, so the
+  // queue is left untouched rather than risking deletion of pending tracks.
+  assert.equal(store.activeQueue.songs.length, 151);
+  assert.equal(removed.length, 0);
+});

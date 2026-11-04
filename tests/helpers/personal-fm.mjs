@@ -49,6 +49,7 @@ export function createFmStore({ queue, buffer, fetch, timers, user: initialUser 
   );
   const requests = [];
   const persisted = [];
+  const removed = [];
   const actions = load(
     '../../src/renderer/stores/playlist/personalFmActions.ts',
     {
@@ -130,7 +131,8 @@ export function createFmStore({ queue, buffer, fetch, timers, user: initialUser 
     },
     persistPersonalFmPreferences: noop,
     persistQueueAppendToStorage: (_queue, songs) => persisted.push(...songs),
+    persistQueueItemRemovalToStorage: (_queue, songId) => removed.push(songId),
     ...actions.personalFmActions,
   });
-  return { store, user, requests, persisted, helpers };
+  return { store, user, requests, persisted, removed, helpers };
 }
