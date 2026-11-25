@@ -6,7 +6,9 @@ import type { Song } from '@/models/song';
 import { resolvePluginLyric } from '@/plugins/lyrics';
 import { convertLyricLinesForDisplay } from '@/services/opencc';
 import { useThemeStore } from './theme';
+import { LYRIC_PAGE_INK, resolveLyricPageIsDark, useSettingStore } from './setting';
 import { normalizeGlobalLyricOffsetMs, normalizeLyricOffsetMs } from '../../shared/lyricOffset';
+import { resolveMaskedMetadata } from '../../shared/embeddedMetadata';
 import {
   normalizeLyricTextConversionMode,
   type LyricTextConversionMode,
@@ -42,6 +44,11 @@ export interface LyricLine {
   translated?: string;
   romanized?: string;
   characters: LyricCharacter[];
+  /**
+   * characters 是否为估算而来——源歌词没有逐字时间戳，时间轴是按行时长均分或整行
+   * 套一个固定时长得到的。所有歌词表面据此放弃逐字着色，直接整行显示。
+   */
+  charactersEstimated?: boolean;
   // 音译逐字字符（与主歌词 characters 一一映射时间）
   romanizedCharacters?: LyricCharacter[];
   // 翻译逐字字符（按字符比例均分时间）
@@ -187,12 +194,79 @@ const compactCandidate = (candidate: LyricSearchCandidate): ManualLyricSelection
   adjust: candidate.adjust,
 });
 
+/** 按歌曲 hash 记录的持久化 map 容量上限：这些 map 随使用只增不减，超出即淘汰最早写入的条目。 */
+const PERSISTED_LYRIC_MAP_LIMIT = 512;
+
+const setPersistedLyricMapEntry = <T>(map: Record<string, T>, key: string, value: T): void => {
+  map[key] = value;
+  const keys = Object.keys(map);
+  const overflow = keys.length - PERSISTED_LYRIC_MAP_LIMIT;
+  if (overflow <= 0) return;
+  // Record 的字符串键按插入序排列（重复写入不改变位置），移除最早的 overflow 条即可
+  for (let i = 0; i < overflow; i += 1) delete map[keys[i]];
+};
+
 // 保持接口返回的原始顺序
 const sortCandidates = (candidates: LyricSearchCandidate[]): LyricSearchCandidate[] => candidates;
 
 // 排序后取第一条作为默认歌词
 const pickDefaultCandidate = (candidates: LyricSearchCandidate[]): LyricSearchCandidate | null =>
   candidates[0] ?? null;
+
+type LyricMatchOptions = {
+  duration?: number;
+  albumAudioId?: string | number;
+  title?: string;
+  artist?: string;
+  embeddedTitle?: string;
+  embeddedArtist?: string;
+};
+
+const lyricSearchKeywords = (title = '', artist = '') =>
+  [artist.trim(), title.trim()].filter(Boolean).join(' - ');
+
+const usableSearchCandidates = (payload: unknown): LyricSearchCandidate[] => {
+  const result = normalizeSearchPayload(payload);
+  return (result?.candidates?.length ? result.candidates : (result?.info ?? [])).filter(
+    isUsableCandidate,
+  );
+};
+
+// 保留原有 hash 和歌曲名称匹配，内嵌名称只作为后续补充。
+const searchAutomaticLyricCandidates = async (
+  hash: string,
+  options: LyricMatchOptions,
+  man: 'yes' | 'no',
+  isCurrent: () => boolean = () => true,
+) => {
+  let query: Parameters<typeof searchLyric>[0] = {
+    hash,
+    duration: options.duration,
+    albumAudioId: options.albumAudioId,
+    man,
+  };
+  let candidates = usableSearchCandidates(await searchLyric(query));
+  const triedKeywords = new Set<string>();
+  for (const embedded of [false, true]) {
+    if (candidates.length > 0 || !isCurrent()) break;
+    // Read live options after each await: native tags can arrive during the hash lookup.
+    const title = embedded
+      ? options.embeddedTitle || options.title
+      : resolveMaskedMetadata(options.title, options.embeddedTitle);
+    const artist = embedded
+      ? options.embeddedArtist || options.artist
+      : resolveMaskedMetadata(options.artist, options.embeddedArtist);
+    if (embedded && !options.embeddedTitle && !options.embeddedArtist) continue;
+    if (!title?.trim()) continue;
+    const keywords = lyricSearchKeywords(title, artist);
+    const key = keywords.replace(/\s+/g, ' ').toLowerCase();
+    if (triedKeywords.has(key)) continue;
+    triedKeywords.add(key);
+    query = { keywords, duration: options.duration, man };
+    candidates = usableSearchCandidates(await searchLyric(query));
+  }
+  return { candidates, query };
+};
 
 const decodeLanguageLine = (
   line: string,
@@ -295,6 +369,111 @@ const buildEnhancedLrcCharacters = (body: string, lineStart: number): LyricChara
 };
 
 const compactLyricText = (text: string): string => text.replace(/\s+/g, '');
+
+/** LRC 行首时间戳 `[mm:ss.xx]`，两处解析复用同一形态，避免正则漂移。 */
+const LRC_LINE_STAMP = /^\[(\d+):(\d+(?:\.\d+)?)\]/;
+
+/** One LRC source line may schedule the same text at several chorus positions. */
+const readLrcLine = (source: string): { times: number[]; body: string } | null => {
+  const times: number[] = [];
+  let body = source;
+  for (let match = body.match(LRC_LINE_STAMP); match; match = body.match(LRC_LINE_STAMP)) {
+    times.push(parseEnhancedLrcTagTime(match[1], match[2]));
+    body = body.slice(match[0].length);
+  }
+  return times.length ? { times: [...new Set(times)], body } : null;
+};
+
+/**
+ * 行内逐字时间戳不属于歌词文本。增强 LRC 的正文形如
+ * `<00:47.38>锁<00:47.65>着`，直接拿去和译文比较会永远不相等，配对与格式判定
+ * 都必须先剥掉。
+ */
+const lyricBodyText = (body: string): string =>
+  compactLyricText(body.replace(ENHANCED_LRC_TAG, ''));
+
+/**
+ * 译文行与原词行允许的时间戳偏差。有些内嵌标签工具会把译文单独四舍五入，
+ * 与原词差上几十毫秒；要求毫秒级完全相等会把这类文件整份判为不匹配。
+ */
+const PAIRED_TIMESTAMP_TOLERANCE_MS = 250;
+
+/**
+ * 两条 LRC 行是否构成「原词 + 译文」：时间戳几乎相同、且文本不同。
+ *
+ * 格式判定与解析循环共用这一处——两者必须一致，否则会出现「判定认可却配不上」
+ * 或「配上了却没被认可」的错位。文本不同这条是承重的：漏掉它，回声句会被当译文。
+ */
+const isPairedFollowUp = (
+  previous: { times: number[]; text: string },
+  next: { times: number[]; text: string },
+): boolean =>
+  previous.times.length === next.times.length &&
+  previous.times.every(
+    (time, index) => Math.abs(next.times[index] - time) <= PAIRED_TIMESTAMP_TOLERANCE_MS,
+  ) &&
+  next.text !== previous.text;
+
+/**
+ * 「双行同时间戳」的内嵌 LRC：第一行原词、第二行译文共用一个时间戳，例如
+ *
+ *   [00:53.02]Baby just let me let go
+ *   [00:53.02]允许我离开
+ *
+ * 只有整份歌词**系统性**成对时才认定。普通歌词也会偶有两句同时间戳的回声句，
+ * 零星碰上就把它们当译文会让原文凭空多出一行重复内容，因此要求：至少两对，
+ * 且成对行占绝大多数。真实文件里存在未译文的行（间奏标记、末尾衬词），所以
+ * 未成对上限按总量放宽到三成，而不是死卡一两行。两条文本相同也不算一对。
+ */
+const hasPairedTimestampLayout = (sourceLines: readonly string[]): boolean => {
+  let lineCount = 0;
+  let pairs = 0;
+  // 待配对的上一行。译文必须与原词**紧邻**——中间隔了空行就不能配，否则下一句
+  // 原词会被当成译文吞掉，整行歌词凭空消失。
+  let pending: { times: number[]; text: string } | null = null;
+
+  for (const sourceLine of sourceLines) {
+    const lrc = readLrcLine(sourceLine);
+    if (!lrc) {
+      // 无时间戳的空行、元信息和 KRC 行同样打断相邻性。
+      pending = null;
+      continue;
+    }
+    const text = lyricBodyText(lrc.body);
+    if (!text) {
+      // 空行打断相邻性；解析循环里也这么处理，两边必须一致。
+      pending = null;
+      continue;
+    }
+    lineCount += 1;
+
+    const current = { times: lrc.times, text };
+    if (pending && isPairedFollowUp(pending, current)) {
+      pairs += 1;
+      pending = null;
+      continue;
+    }
+    pending = current;
+  }
+
+  const entries = lineCount;
+  // 清空待配对状态不能抹掉已经计入的独立行；每个成功配对恰好消费两行。
+  const unpaired = entries - pairs * 2;
+
+  const allowedUnpaired = Math.max(2, Math.round(entries * 0.3));
+  const accepted = pairs >= 2 && unpaired <= allowedUnpaired;
+  // 只在「有候选对却被否决」时留痕：这正是格式看着像、判定却说不是的情况，
+  // 也是最该记录的一类。正常内嵌歌词不刷屏。
+  if (!accepted && pairs > 0) {
+    logger.info('LyricStore', 'Paired-timestamp layout rejected', {
+      entries,
+      pairs,
+      unpaired,
+      allowedUnpaired,
+    });
+  }
+  return accepted;
+};
 
 const stripEmbeddedSecondaryText = (characters: LyricCharacter[], textToStrip: string): boolean => {
   const suffix = compactLyricText(textToStrip);
@@ -433,19 +612,33 @@ const getSecondaryText = (line: LyricLine, mode: LyricsMode): string => {
 
 // 播放页歌词默认颜色
 export const DEFAULT_LYRIC_PLAYED_COLOR = '#31cfa1';
-export const DEFAULT_LYRIC_UNPLAYED_COLOR = '#ffffff';
+/** 浅色歌词页的默认已播放色：品牌绿等色相加深（#31cfa1 对浅背景对比度仅 ~1.8:1，
+ * normalizeAccent 的浅色带 [0.42,0.55] 对它无调整效果，需显式加深常量）。 */
+const DEFAULT_LYRIC_PLAYED_COLOR_LIGHT = '#0e8f66';
+const DEFAULT_LYRIC_UNPLAYED_COLOR = '#ffffff';
+/** 浅色歌词页的默认未播放色：深色文字保证浅背景可读。 */
+const DEFAULT_LYRIC_UNPLAYED_COLOR_LIGHT = LYRIC_PAGE_INK;
 export const LYRIC_COVER_COLOR_VALUE = '__cover__';
+
+/** 歌词页当前是否深色（外观模式设置 + 主程序主题共同决定）。供取色器等场景复用。 */
+export const currentLyricPageIsDark = (): boolean => {
+  const settingStore = useSettingStore();
+  const themeStore = useThemeStore();
+  return resolveLyricPageIsDark(settingStore.lyricPageAppearanceMode, themeStore.isDark);
+};
 
 const resolveLyricColor = (value: string, fallback: string): string => {
   if (value === LYRIC_COVER_COLOR_VALUE) {
     const themeStore = useThemeStore();
-    // Lyrics have a dark backdrop regardless of the application theme.
-    return getNormalizedAccent(themeStore.coverColor || DEFAULT_ACCENT, true);
+    return getNormalizedAccent(themeStore.coverColor || DEFAULT_ACCENT, currentLyricPageIsDark());
   }
   return value || fallback;
 };
 
-const parseLyricDetailPayload = (payload: LyricDetailResponse): ParsedLyricPreview => {
+const parseLyricDetailPayload = (
+  payload: LyricDetailResponse,
+  options?: { pairDuplicateTimestamps?: boolean },
+): ParsedLyricPreview => {
   const content = String(payload.decodeContent ?? payload.lyric ?? '')
     .replace(/^\uFEFF/, '')
     .replace(/&apos;/g, "'")
@@ -470,16 +663,29 @@ const parseLyricDetailPayload = (payload: LyricDetailResponse): ParsedLyricPrevi
     : {};
   const charRegex = /<(\d+),(\d+),\d+>([^<]+)/g;
   const parsedLines: LyricLine[] = [];
+  // Expand only after source-indexed [language:] metadata has been applied.
+  const lrcTimes = new Map<LyricLine, number[]>();
+  // 仅内嵌歌词会尝试「双行同时间戳」：该格式由内嵌标签工具生成，网络歌词里
+  // 偶发的同时间戳回声句不该被当成译文。
+  const usePairedTimestamps = Boolean(
+    options?.pairDuplicateTimestamps && hasPairedTimestampLayout(sourceLines),
+  );
+  // 上一条 LRC 解析结果，供同时间戳的下一行认领为译文。
+  let lastLrcEntry: { times: number[]; line: LyricLine } | null = null;
 
   for (const sourceLine of sourceLines) {
     const krcMatch = sourceLine.match(/^\[(\d+),(\d+)\](.*)$/);
 
     if (krcMatch) {
+      // KRC 与 LRC 是两种格式，交替出现时不能跨格式配对译文。
+      lastLrcEntry = null;
       const lineStart = Number.parseInt(krcMatch[1], 10);
       const lineDuration = Number.parseInt(krcMatch[2], 10);
       const lineContent = krcMatch[3] ?? '';
       const characters: LyricCharacter[] = [];
       const matches = Array.from(lineContent.matchAll(charRegex));
+      // KRC 行没有逐字标签时，字符时间轴由 buildFallbackCharacters 按字数均分估算。
+      let charactersEstimated = false;
 
       if (matches.length > 0) {
         for (const match of matches) {
@@ -498,6 +704,7 @@ const parseLyricDetailPayload = (payload: LyricDetailResponse): ParsedLyricPrevi
       } else {
         const text = lineContent.replace(/<.*?>/g, '').trim();
         if (text) {
+          charactersEstimated = true;
           characters.push(...buildFallbackCharacters(text, lineStart, lineDuration));
         }
       }
@@ -507,34 +714,61 @@ const parseLyricDetailPayload = (payload: LyricDetailResponse): ParsedLyricPrevi
           time: characters[0].startTime / 1000,
           text: characters.map((c) => c.text).join(''),
           characters,
+          ...(charactersEstimated ? { charactersEstimated: true } : {}),
         });
       }
       continue;
     }
 
-    const lrcMatch = sourceLine.match(/^\[(\d+):(\d+(?:\.\d+)?)\](.*)$/);
-    if (lrcMatch) {
-      const minutes = Number.parseInt(lrcMatch[1], 10);
-      const seconds = Number.parseFloat(lrcMatch[2]);
-      const startTime = Math.round((minutes * 60 + seconds) * 1000);
-      const body = lrcMatch[3] ?? '';
+    const lrc = readLrcLine(sourceLine);
+    if (lrc) {
+      const startTime = lrc.times[0];
+      const body = lrc.body;
+      const compacted = lyricBodyText(body);
+
+      // 只有时间戳、没有正文（包括只剩行内时间戳）的行与空行等价。检测循环
+      // 已按空行处理，解析不能把它当正文建行，否则下一句原词会被当成译文吞掉。
+      if (!compacted) {
+        lastLrcEntry = null;
+        continue;
+      }
+
+      // 双行同时间戳：与上一条 LRC 构成「原词 + 译文」时，认作上一条的译文。
+      if (
+        usePairedTimestamps &&
+        lastLrcEntry &&
+        compacted &&
+        isPairedFollowUp(
+          { times: lastLrcEntry.times, text: compactLyricText(lastLrcEntry.line.text) },
+          { times: lrc.times, text: compacted },
+        )
+      ) {
+        lastLrcEntry.line.translated = body.replace(ENHANCED_LRC_TAG, '').trim();
+        lastLrcEntry = null;
+        continue;
+      }
 
       // 增强模式带行内逐字时间戳，按逐字解析；否则整行作为一个字符
       const enhancedCharacters = buildEnhancedLrcCharacters(body, startTime);
       if (enhancedCharacters.length > 0) {
-        parsedLines.push({
+        const entry: LyricLine = {
           time: enhancedCharacters[0].startTime / 1000,
           text: enhancedCharacters.map((c) => c.text).join(''),
           characters: enhancedCharacters,
-        });
+        };
+        parsedLines.push(entry);
+        lrcTimes.set(entry, lrc.times);
+        lastLrcEntry = { times: lrc.times, line: entry };
         continue;
       }
 
       const text = body.trim();
       if (text) {
-        parsedLines.push({
+        const entry: LyricLine = {
           time: startTime / 1000,
           text,
+          // 整行当作一个字、固定 3 秒，同样是估算而非逐字数据。
+          charactersEstimated: true,
           characters: [
             {
               text,
@@ -543,20 +777,28 @@ const parseLyricDetailPayload = (payload: LyricDetailResponse): ParsedLyricPrevi
               highlighted: false,
             },
           ],
-        });
+        };
+        parsedLines.push(entry);
+        lrcTimes.set(entry, lrc.times);
+        lastLrcEntry = { times: lrc.times, line: entry };
       }
+    } else {
+      lastLrcEntry = null;
     }
   }
 
   let hasTranslation = false;
   let hasRomanization = false;
-  const lines = parsedLines.map((line, index) => {
+  const lines = parsedLines.flatMap((line, index) => {
     let translated = '';
     let romanized = '';
 
     const translationLine = translationLyrics?.[index];
     if (Array.isArray(translationLine) && translationLine.length > 0) {
       translated = String(translationLine[0] ?? '').trim();
+    } else if (line.translated) {
+      // 双行同时间戳解析出的译文；[language:] 块优先，两者通常不会同时存在。
+      translated = line.translated;
     }
 
     const romanizationLine = romanizationLyrics?.[index];
@@ -636,17 +878,32 @@ const parseLyricDetailPayload = (payload: LyricDetailResponse): ParsedLyricPrevi
 
     const romanTokens = resolveRomanTokens({ romanizedCharacters, romanized });
 
-    return {
-      time: line.time,
-      text: line.text,
-      characters: line.characters,
-      translated: translated || undefined,
-      romanized: romanized || undefined,
-      romanizedCharacters,
-      translatedCharacters,
-      rubyUnits: buildRubyUnits(line.characters, romanTokens.tokens, romanTokens.joiner),
-    };
+    const times = lrcTimes.get(line) ?? [line.time * 1000];
+    return times.map((time) => {
+      const offset = time - times[0];
+      const shift = (characters: LyricCharacter[]) =>
+        offset === 0
+          ? characters
+          : characters.map((char) => ({
+              ...char,
+              startTime: char.startTime + offset,
+              endTime: char.endTime + offset,
+            }));
+      const characters = shift(line.characters);
+      return {
+        time: (Math.round(line.time * 1000) + offset) / 1000,
+        text: line.text,
+        characters,
+        charactersEstimated: line.charactersEstimated,
+        translated: translated || undefined,
+        romanized: romanized || undefined,
+        romanizedCharacters: romanizedCharacters && shift(romanizedCharacters),
+        translatedCharacters: translatedCharacters && shift(translatedCharacters),
+        rubyUnits: buildRubyUnits(characters, romanTokens.tokens, romanTokens.joiner),
+      };
+    });
   });
+  lines.sort((a, b) => a.time - b.time);
 
   return {
     lines,
@@ -661,6 +918,11 @@ const parseLyricDetailPayload = (payload: LyricDetailResponse): ParsedLyricPrevi
 export const DEFAULT_LYRIC_FILTER_PATTERN =
   '^(作词|作曲|编曲|制作人|录音|混音|母带|出品|发行|企划|监制|和声|吉他|贝斯|鼓|键盘|弦乐|词|曲|编|唱片|OP|SP|原唱|翻唱|许可|音乐人|纯音乐|宣推|协作推广|策划|统筹|营销|推广|制作|配唱|和音|弦乐编写|人声录音|人声编辑)[：:]|^(Lyrics|Composed|Produced|Written|Arranged|Mixed|Mastered|Recorded|Performed) by[：:]|^[『「【].*[』」】]$|未经著作权人许可|不得翻唱|翻录或使用|听歌就在';
 
+// 已编译歌词过滤正则缓存：buildFilteredLyricEntries/resolveVisibleLyricIndex 会对每行调用本函数，
+// 同一 pattern 反复 new RegExp 是行切换热路径上的重复编译；编译失败的 pattern 也缓存，避免每行抛异常。
+const lyricFilterRegexCache = new Map<string, RegExp | null>();
+const LYRIC_FILTER_REGEX_CACHE_LIMIT = 16;
+
 /**
  * 测试歌词行是否应被过滤
  * @param text 歌词文本
@@ -670,22 +932,44 @@ export const DEFAULT_LYRIC_FILTER_PATTERN =
 export function testLyricFilter(text: string, enabled: boolean, pattern: string): boolean {
   if (!enabled || !text) return false;
   const effectivePattern = pattern.trim() || DEFAULT_LYRIC_FILTER_PATTERN;
-  try {
-    return new RegExp(effectivePattern).test(text);
-  } catch {
-    return false;
+  let regex = lyricFilterRegexCache.get(effectivePattern);
+  if (regex === undefined) {
+    try {
+      regex = new RegExp(effectivePattern);
+    } catch {
+      regex = null;
+    }
+    if (lyricFilterRegexCache.size >= LYRIC_FILTER_REGEX_CACHE_LIMIT) {
+      lyricFilterRegexCache.clear();
+    }
+    lyricFilterRegexCache.set(effectivePattern, regex);
   }
+  return regex ? regex.test(text) : false;
 }
 
-// 同一 hash 的在途歌词请求去重：避免切歌瞬间 playTrack 与歌词页 watch 各自触发，
+// 同一歌曲及匹配信息的在途请求去重：避免 playTrack 与歌词页 watch 各自触发，
 // 导致对同一首歌并发多次 searchLyric/getLyric，挤占本地服务器、拖慢音频首包。
-let inflightLyricHash: string | null = null;
+type LyricFetchOptions = LyricMatchOptions & {
+  preserveCurrent?: boolean;
+  force?: boolean;
+  track?: Song;
+  isCurrent?: () => boolean;
+};
+let inflightLyricRequest: {
+  key: string;
+  serial: number;
+  update: (options: LyricFetchOptions) => void;
+} | null = null;
+let inflightManualRequest: { hash: string; serial: number } | null = null;
 const inflightCandidateDetailMap = new Map<string, Promise<CandidateLyricDetail | null>>();
 const lyricResultCache = new Map<string, CachedLyricResult>();
 const LYRIC_RESULT_CACHE_LIMIT = 32;
 
-const getLyricResultCacheKey = (hash: string, candidate?: LyricSearchCandidate | null) =>
-  `${hash}:${candidate ? getLyricCandidateKey(candidate) : 'auto'}`;
+const getLyricResultCacheKey = (
+  hash: string,
+  candidate?: LyricSearchCandidate | null,
+  keywords = '',
+) => `${hash}:${candidate ? getLyricCandidateKey(candidate) : `auto:${keywords}`}`;
 
 const rememberLyricResult = (key: string, value: CachedLyricResult) => {
   if (!key) return;
@@ -695,6 +979,35 @@ const rememberLyricResult = (key: string, value: CachedLyricResult) => {
     const oldestKey = lyricResultCache.keys().next().value;
     if (!oldestKey) break;
     lyricResultCache.delete(oldestKey);
+  }
+};
+
+// 候选歌词缓存:每条是完整解析结果(数十行歌词对象),规模可观。放在模块级
+// 而非 $state,避免被 Pinia $subscribe / deep watch 每次行切换都全量遍历
+// (行切换卡顿根因,见 docs/2026-11-01-folia-line-switch-jank-rca.md)。
+// UI 不直接绑定这两个缓存,均经 resolveCandidateDetail / previewCandidate 读取。
+const CANDIDATE_CACHE_LIMIT = 128;
+const candidateDetailStoreMap = new Map<string, LyricDetailResponse | null>();
+const candidatePreviewStoreMap = new Map<string, ParsedLyricPreview | null>();
+
+// 两个缓存按同 key 成对写入(见 resolveCandidateDetail),故成对淘汰最老条目。
+const rememberCandidateCache = (
+  key: string,
+  detail: LyricDetailResponse | null,
+  preview: ParsedLyricPreview | null,
+) => {
+  if (!key) return;
+  if (candidateDetailStoreMap.has(key)) {
+    candidateDetailStoreMap.delete(key);
+    candidatePreviewStoreMap.delete(key);
+  }
+  candidateDetailStoreMap.set(key, detail);
+  candidatePreviewStoreMap.set(key, preview);
+  while (candidateDetailStoreMap.size > CANDIDATE_CACHE_LIMIT) {
+    const oldestKey = candidateDetailStoreMap.keys().next().value;
+    if (!oldestKey) break;
+    candidateDetailStoreMap.delete(oldestKey);
+    candidatePreviewStoreMap.delete(oldestKey);
   }
 };
 
@@ -733,12 +1046,15 @@ export const useLyricStore = defineStore('lyric', {
     detailResolved: false,
     sourceDialogOpen: false,
     candidateHash: '',
+    candidateMatchKey: '',
+    candidateRequestSerial: 0,
     candidates: [] as LyricSearchCandidate[],
-    candidatePreviewMap: {} as Record<string, ParsedLyricPreview | null>,
-    candidateDetailMap: {} as Record<string, LyricDetailResponse | null>,
+    // 候选缓存写入计数:缓存本体在模块级(非响应式),组件用本标量建立更新依赖
+    candidateCacheRevision: 0,
     autoCandidateKey: '',
     currentCandidateKey: '',
     manualLyricMap: {} as Record<string, ManualLyricSelection>,
+    embeddedLyricSelectionMap: {} as Record<string, boolean>,
     // 每首歌的歌词时间偏移（毫秒），key 为歌曲 hash/id
     timeOffsetMap: {} as Record<string, number>,
     // 所有歌曲共用的时间校准；与单曲微调叠加，切歌和重置单曲时保留。
@@ -760,9 +1076,17 @@ export const useLyricStore = defineStore('lyric', {
       return normalizeGlobalLyricOffsetMs(this.globalTimeOffsetMs) + this.currentTrackTimeOffset;
     },
     effectivePlayedColor: (state) =>
-      resolveLyricColor(state.playedColor, DEFAULT_LYRIC_PLAYED_COLOR),
+      resolveLyricColor(
+        state.playedColor,
+        currentLyricPageIsDark() ? DEFAULT_LYRIC_PLAYED_COLOR : DEFAULT_LYRIC_PLAYED_COLOR_LIGHT,
+      ),
     effectiveUnplayedColor: (state) =>
-      resolveLyricColor(state.unplayedColor, DEFAULT_LYRIC_UNPLAYED_COLOR),
+      resolveLyricColor(
+        state.unplayedColor,
+        currentLyricPageIsDark()
+          ? DEFAULT_LYRIC_UNPLAYED_COLOR
+          : DEFAULT_LYRIC_UNPLAYED_COLOR_LIGHT,
+      ),
     // 兼容旧代码
     secondaryEnabled: (state) => state.wantTranslation || state.wantRomanization,
     canShowSecondary: (state) => state.hasTranslation || state.hasRomanization,
@@ -889,7 +1213,7 @@ export const useLyricStore = defineStore('lyric', {
       const current = this.currentTrackTimeOffset;
       if (!Number.isFinite(deltaMs)) return current;
       const next = normalizeLyricOffsetMs(current + deltaMs);
-      this.timeOffsetMap[this.loadedHash] = next;
+      setPersistedLyricMapEntry(this.timeOffsetMap, this.loadedHash, next);
       return next;
     },
     // 重置当前歌曲的歌词时间偏移
@@ -922,13 +1246,46 @@ export const useLyricStore = defineStore('lyric', {
     setLyric(content: string, hash = '') {
       this.parseLyricContent({ decodeContent: content }, hash, { detailResolved: false });
     },
+    useEmbeddedLyric(hash: string, content?: string): boolean {
+      const lyric = content?.trim();
+      if (!lyric) return false;
+      this.requestSerial += 1;
+      if (
+        this.loadedHash === hash &&
+        this.currentCandidateKey === 'embedded' &&
+        this.rawLyric === lyric
+      ) {
+        this.isLoading = false;
+        this.tips = this.lines.length ? '使用内嵌歌词' : '使用内嵌文本歌词';
+        return true;
+      }
+      this.parseLyricContent({ decodeContent: lyric }, hash, {
+        detailResolved: false,
+        pairDuplicateTimestamps: true,
+      });
+      this.currentCandidateKey = 'embedded';
+      this.tips = this.lines.length ? '使用内嵌歌词' : '使用内嵌文本歌词';
+      return true;
+    },
+    previewEmbeddedLyric(content: string): ParsedLyricPreview {
+      return parseLyricDetailPayload({ decodeContent: content }, { pairDuplicateTimestamps: true });
+    },
+    applyEmbeddedLyric(hash: string, content: string): boolean {
+      const normalizedHash = hash.trim();
+      if (!normalizedHash || !this.useEmbeddedLyric(normalizedHash, content)) return false;
+      delete this.manualLyricMap[normalizedHash];
+      setPersistedLyricMapEntry(this.embeddedLyricSelectionMap, normalizedHash, true);
+      return true;
+    },
     parseLyricContent(
       payload: LyricDetailResponse,
       hash = '',
-      options?: { detailResolved?: boolean },
+      options?: { detailResolved?: boolean; pairDuplicateTimestamps?: boolean },
     ) {
       this.resetLyricsState({ hash, tips: '暂无歌词' });
-      const parsed = parseLyricDetailPayload(payload);
+      const parsed = parseLyricDetailPayload(payload, {
+        pairDuplicateTimestamps: options?.pairDuplicateTimestamps,
+      });
       this.lines = parsed.lines;
       void this.refreshDisplayLines();
       this.rawLyric = parsed.rawLyric;
@@ -942,63 +1299,73 @@ export const useLyricStore = defineStore('lyric', {
     // 默认歌词解析（man=no）：仅返回最佳匹配候选，不触碰弹窗候选列表状态
     async resolveDefaultLyricTarget(
       hash: string,
-      options?: { duration?: number; albumAudioId?: string | number },
+      options?: LyricMatchOptions & { isCurrent?: () => boolean },
     ): Promise<LyricSearchCandidate | null> {
       const normalizedHash = String(hash ?? '').trim();
       if (!normalizedHash) return null;
 
-      const searchResult = normalizeSearchPayload(
-        await searchLyric(normalizedHash, {
-          duration: options?.duration,
-          albumAudioId: options?.albumAudioId,
-          man: 'no',
-        }),
+      const { candidates } = await searchAutomaticLyricCandidates(
+        normalizedHash,
+        options ?? {},
+        'no',
+        options?.isCurrent,
       );
-      const candidates =
-        Array.isArray(searchResult?.candidates) && searchResult.candidates.length > 0
-          ? searchResult.candidates
-          : Array.isArray(searchResult?.info)
-            ? searchResult.info
-            : [];
       return pickDefaultCandidate(candidates);
+    },
+    // 手动关键词搜索不覆盖 hash 匹配缓存或智能推荐；只有应用后才为当前歌曲保存选择。
+    async searchLyricCandidates(query: { title: string; artist: string; duration?: number }) {
+      const keywords = lyricSearchKeywords(query.title, query.artist);
+      if (!keywords) return [] as LyricSearchCandidate[];
+      return sortCandidates(
+        usableSearchCandidates(
+          await searchLyric({ keywords, duration: query.duration, man: 'yes' }),
+        ),
+      );
     },
     async fetchLyricCandidates(
       hash: string,
-      options?: {
-        duration?: number;
-        albumAudioId?: string | number;
+      options?: LyricMatchOptions & {
         force?: boolean;
         hydratePreviews?: boolean;
       },
     ) {
       const normalizedHash = String(hash ?? '').trim();
       if (!normalizedHash) return [] as LyricSearchCandidate[];
-      if (!options?.force && this.candidateHash === normalizedHash && this.candidates.length > 0) {
+      const serial = ++this.candidateRequestSerial;
+      const matchKey = getLyricResultCacheKey(
+        normalizedHash,
+        null,
+        JSON.stringify([
+          options?.title,
+          options?.artist,
+          options?.embeddedTitle,
+          options?.embeddedArtist,
+        ]),
+      );
+      if (
+        !options?.force &&
+        this.candidateHash === normalizedHash &&
+        this.candidateMatchKey === matchKey &&
+        this.candidates.length > 0
+      ) {
         if (options?.hydratePreviews) await this.hydrateCandidatePreviews(this.candidates);
         return this.candidates;
       }
 
-      const searchResult = normalizeSearchPayload(
-        await searchLyric(normalizedHash, {
-          duration: options?.duration,
-          albumAudioId: options?.albumAudioId,
-          man: 'yes',
-        }),
+      const { candidates, query } = await searchAutomaticLyricCandidates(
+        normalizedHash,
+        options ?? {},
+        'yes',
+        () => serial === this.candidateRequestSerial,
       );
-      const candidates = sortCandidates(
-        Array.isArray(searchResult?.candidates) && searchResult.candidates.length > 0
-          ? searchResult.candidates
-          : Array.isArray(searchResult?.info)
-            ? searchResult.info
-            : [],
-      );
+      if (serial !== this.candidateRequestSerial) return candidates;
 
       // 智能推荐标记“默认歌词”：再取一次 man=no 的最佳匹配，按候选 id 在列表中定位。
       // accesskey 跨请求可能变化，故只能用 id 匹配；匹配不到时回退为列表首条。
-      const defaultTarget = await this.resolveDefaultLyricTarget(normalizedHash, {
-        duration: options?.duration,
-        albumAudioId: options?.albumAudioId,
-      });
+      // 沿用实际命中的查询，关键词回退后无需再发一次已失败的 hash 查询。
+      const defaultTarget = candidates.length
+        ? pickDefaultCandidate(usableSearchCandidates(await searchLyric({ ...query, man: 'no' })))
+        : null;
       const defaultId = defaultTarget?.id != null ? String(defaultTarget.id) : '';
       const autoCandidate =
         (defaultId
@@ -1011,22 +1378,24 @@ export const useLyricStore = defineStore('lyric', {
           ? [autoCandidate, ...candidates.filter((candidate) => candidate !== autoCandidate)]
           : candidates;
 
+      if (serial !== this.candidateRequestSerial) return orderedCandidates;
       this.candidateHash = normalizedHash;
+      this.candidateMatchKey = matchKey;
       this.candidates = orderedCandidates;
-      this.candidatePreviewMap = {};
-      this.candidateDetailMap = {};
+      candidateDetailStoreMap.clear();
+      candidatePreviewStoreMap.clear();
       this.autoCandidateKey = autoCandidate ? getLyricCandidateKey(autoCandidate) : '';
       if (options?.hydratePreviews) await this.hydrateCandidatePreviews(candidates);
-      return candidates;
+      return orderedCandidates;
     },
     async resolveCandidateDetail(
       candidate: LyricSearchCandidate,
     ): Promise<CandidateLyricDetail | null> {
       if (!isUsableCandidate(candidate)) return null;
       const key = getLyricCandidateKey(candidate);
-      if (Object.prototype.hasOwnProperty.call(this.candidateDetailMap, key)) {
-        const detail = this.candidateDetailMap[key];
-        const parsed = this.candidatePreviewMap[key];
+      if (candidateDetailStoreMap.has(key)) {
+        const detail = candidateDetailStoreMap.get(key);
+        const parsed = candidatePreviewStoreMap.get(key);
         return detail && parsed ? { detail, parsed } : null;
       }
 
@@ -1038,15 +1407,13 @@ export const useLyricStore = defineStore('lyric', {
           const lyricData = normalizeDetailPayload(
             await getLyric(String(candidate.id), String(candidate.accesskey)),
           );
-          if (!lyricData) {
-            this.candidateDetailMap[key] = null;
-            this.candidatePreviewMap[key] = null;
-            return null;
-          }
+          // 空响应可能是上游瞬时异常，不写入永久缓存：否则一次失败会让该候选
+          // 整个会话内始终命中 null，无法重试。并发去重由 inflightCandidateDetailMap 负责。
+          if (!lyricData) return null;
 
           const parsed = parseLyricDetailPayload(lyricData);
-          this.candidateDetailMap[key] = lyricData;
-          this.candidatePreviewMap[key] = parsed;
+          rememberCandidateCache(key, lyricData, parsed);
+          this.candidateCacheRevision++;
           return { detail: lyricData, parsed };
         } finally {
           inflightCandidateDetailMap.delete(key);
@@ -1056,18 +1423,22 @@ export const useLyricStore = defineStore('lyric', {
       inflightCandidateDetailMap.set(key, request);
       return request;
     },
+    // 读取候选预览缓存:缓存本体非响应式,依赖方需另行跟踪 candidateCacheRevision
+    getCandidatePreview(key: string): ParsedLyricPreview | null {
+      return candidatePreviewStoreMap.get(key) ?? null;
+    },
     async hydrateCandidatePreviews(candidates: LyricSearchCandidate[]) {
       const usableCandidates = candidates.filter(isUsableCandidate);
       if (usableCandidates.length === 0) return;
 
       await Promise.all(
         usableCandidates.map((candidate) =>
+          // 失败结果不写缓存：网络抖动后再次打开候选列表应能重新请求。
+          // 并发重复请求由 resolveCandidateDetail 内的 inflightCandidateDetailMap 合并。
           this.resolveCandidateDetail(candidate).catch((error) => {
             logger.warn('LyricStore', 'Resolve lyric candidate failed', error, {
               key: getLyricCandidateKey(candidate),
             });
-            this.candidateDetailMap[getLyricCandidateKey(candidate)] = null;
-            this.candidatePreviewMap[getLyricCandidateKey(candidate)] = null;
             return null;
           }),
         ),
@@ -1085,31 +1456,40 @@ export const useLyricStore = defineStore('lyric', {
       const normalizedHash = String(hash ?? '').trim();
       if (!normalizedHash || !isUsableCandidate(candidate)) return false;
 
-      const resolved = await this.resolveCandidateDetail(candidate);
-      if (!resolved) return false;
+      const serial = ++this.requestSerial;
+      const request = { hash: normalizedHash, serial };
+      inflightManualRequest = request;
+      try {
+        const resolved = await this.resolveCandidateDetail(candidate);
+        if (!resolved || serial !== this.requestSerial) return false;
 
-      this.parseLyricContent(resolved.detail, normalizedHash, { detailResolved: true });
-      this.currentCandidateKey = getLyricCandidateKey(candidate);
-      rememberLyricResult(getLyricResultCacheKey(normalizedHash, candidate), {
-        detail: resolved.detail,
-        currentCandidateKey: this.currentCandidateKey,
-      });
-      if (options?.remember) {
-        this.manualLyricMap[normalizedHash] = compactCandidate(candidate);
+        this.parseLyricContent(resolved.detail, normalizedHash, { detailResolved: true });
+        this.currentCandidateKey = getLyricCandidateKey(candidate);
+        rememberLyricResult(getLyricResultCacheKey(normalizedHash, candidate), {
+          detail: resolved.detail,
+          currentCandidateKey: this.currentCandidateKey,
+        });
+        delete this.embeddedLyricSelectionMap[normalizedHash];
+        if (options?.remember) {
+          setPersistedLyricMapEntry(
+            this.manualLyricMap,
+            normalizedHash,
+            compactCandidate(candidate),
+          );
+        }
+        return true;
+      } finally {
+        if (inflightManualRequest === request) inflightManualRequest = null;
       }
-      return true;
     },
-    async restoreAutoLyric(
-      hash: string,
-      options?: { duration?: number; albumAudioId?: string | number },
-    ) {
+    async restoreAutoLyric(hash: string, options?: LyricMatchOptions & { track?: Song }) {
       const normalizedHash = String(hash ?? '').trim();
       if (!normalizedHash) return;
       delete this.manualLyricMap[normalizedHash];
+      delete this.embeddedLyricSelectionMap[normalizedHash];
       this.currentCandidateKey = '';
       await this.fetchLyrics(normalizedHash, {
-        duration: options?.duration,
-        albumAudioId: options?.albumAudioId,
+        ...options,
         force: true,
       });
     },
@@ -1146,16 +1526,8 @@ export const useLyricStore = defineStore('lyric', {
         }
       });
     },
-    async fetchLyrics(
-      hash: string,
-      options?: {
-        preserveCurrent?: boolean;
-        duration?: number;
-        albumAudioId?: string | number;
-        force?: boolean;
-        track?: Song;
-      },
-    ) {
+    async fetchLyrics(hash: string, options?: LyricFetchOptions) {
+      if (options?.isCurrent && !options.isCurrent()) return;
       const normalizedHash = String(hash ?? '').trim();
       if (!normalizedHash) {
         this.clear('', '暂无歌词');
@@ -1163,29 +1535,71 @@ export const useLyricStore = defineStore('lyric', {
       }
 
       if (
+        inflightManualRequest?.hash === normalizedHash &&
+        inflightManualRequest.serial === this.requestSerial
+      )
+        return;
+      const manualCandidate = this.manualLyricMap[normalizedHash];
+      if (
+        this.embeddedLyricSelectionMap[normalizedHash] &&
+        !isUsableCandidate(manualCandidate) &&
+        this.useEmbeddedLyric(normalizedHash, options?.track?.embeddedMetadata?.lyric)
+      )
+        return;
+
+      if (
         this.loadedHash === normalizedHash &&
         (this.lines.length > 0 || Boolean(this.rawLyric)) &&
-        !options?.force &&
-        (!options?.preserveCurrent || this.detailResolved)
+        this.detailResolved &&
+        this.currentCandidateKey !== 'embedded' &&
+        !options?.force
       ) {
         return;
       }
 
-      // 同一 hash 已有在途请求时跳过，避免并发重复拉取
-      if (inflightLyricHash === normalizedHash && !options?.force) {
+      const cacheKey = getLyricResultCacheKey(
+        normalizedHash,
+        isUsableCandidate(manualCandidate) ? manualCandidate : null,
+      );
+      if (
+        inflightLyricRequest?.key === cacheKey &&
+        inflightLyricRequest.serial === this.requestSerial &&
+        !options?.force
+      ) {
+        inflightLyricRequest.update(options ?? {});
         return;
       }
 
+      const match: LyricMatchOptions = {};
+      const updateOptions = (next: LyricFetchOptions) => {
+        options = { ...options, ...next };
+        const track = options.track;
+        Object.assign(match, {
+          duration: options.duration,
+          albumAudioId: options.albumAudioId ?? track?.albumAudioId ?? track?.mixSongId,
+          title: options.title ?? track?.name ?? track?.title,
+          artist: options.artist ?? track?.artist,
+          embeddedTitle: options.embeddedTitle ?? track?.embeddedMetadata?.title,
+          embeddedArtist: options.embeddedArtist ?? track?.embeddedMetadata?.artist,
+        });
+      };
+      updateOptions(options ?? {});
       const requestSerial = this.requestSerial + 1;
       this.requestSerial = requestSerial;
-      inflightLyricHash = normalizedHash;
+      const ownsRequest = () =>
+        requestSerial === this.requestSerial && (!options?.isCurrent || options.isCurrent());
+      const request = { key: cacheKey, serial: requestSerial, update: updateOptions };
+      inflightLyricRequest = request;
+      const tryEmbeddedFallback = () =>
+        ownsRequest() &&
+        this.useEmbeddedLyric(normalizedHash, options?.track?.embeddedMetadata?.lyric);
 
-      const shouldPreserveCurrentLines =
+      const shouldPreserveCurrentLyrics =
         Boolean(options?.preserveCurrent) &&
         this.loadedHash === normalizedHash &&
-        this.lines.length > 0;
+        (this.lines.length > 0 || Boolean(this.rawLyric));
 
-      if (shouldPreserveCurrentLines) {
+      if (shouldPreserveCurrentLyrics) {
         this.isLoading = true;
         this.tips = '歌词加载中...';
       } else {
@@ -1193,11 +1607,6 @@ export const useLyricStore = defineStore('lyric', {
       }
 
       try {
-        const manualCandidate = this.manualLyricMap[normalizedHash];
-        const cacheKey = getLyricResultCacheKey(
-          normalizedHash,
-          isUsableCandidate(manualCandidate) ? manualCandidate : null,
-        );
         const cached = !options?.force ? lyricResultCache.get(cacheKey) : null;
         if (cached) {
           this.parseLyricContent(cached.detail, normalizedHash, { detailResolved: true });
@@ -1217,7 +1626,7 @@ export const useLyricStore = defineStore('lyric', {
             force: Boolean(options?.force),
             preserveCurrent: Boolean(options?.preserveCurrent),
           });
-          if (requestSerial !== this.requestSerial) return true;
+          if (!ownsRequest()) return true;
           if (!pluginLyric) return false;
 
           const detail = { decodeContent: pluginLyric.decodeContent };
@@ -1235,45 +1644,45 @@ export const useLyricStore = defineStore('lyric', {
           return;
         }
 
-        const albumAudioId =
-          options?.albumAudioId ?? options?.track?.albumAudioId ?? options?.track?.mixSongId;
         const target = isUsableCandidate(manualCandidate)
           ? manualCandidate
-          : await this.resolveDefaultLyricTarget(normalizedHash, {
-              duration: options?.duration,
-              albumAudioId,
-            });
-        if (requestSerial !== this.requestSerial) return;
+          : await this.resolveDefaultLyricTarget(
+              normalizedHash,
+              Object.assign(match, {
+                isCurrent: ownsRequest,
+              }),
+            );
+        if (!ownsRequest()) return;
 
         if (!target?.id || !target.accesskey) {
           if (!preferPluginLyric && (await tryResolvePluginLyric())) {
             return;
           }
-          if (options?.preserveCurrent && this.lines.length > 0) {
+          if (shouldPreserveCurrentLyrics) {
             this.isLoading = false;
             this.loadedHash = normalizedHash;
             this.tips = '歌词已加载';
-            this.detailResolved = false;
             return;
           }
+          if (tryEmbeddedFallback()) return;
           this.clear(normalizedHash, '暂无歌词');
           return;
         }
 
         const resolved = await this.resolveCandidateDetail(target);
-        if (requestSerial !== this.requestSerial) return;
+        if (!ownsRequest()) return;
 
         if (!resolved) {
           if (!preferPluginLyric && (await tryResolvePluginLyric())) {
             return;
           }
-          if (options?.preserveCurrent && this.lines.length > 0) {
+          if (shouldPreserveCurrentLyrics) {
             this.isLoading = false;
             this.loadedHash = normalizedHash;
             this.tips = '歌词已加载';
-            this.detailResolved = false;
             return;
           }
+          if (tryEmbeddedFallback()) return;
           this.clear(normalizedHash, '暂无歌词');
           return;
         }
@@ -1286,19 +1695,19 @@ export const useLyricStore = defineStore('lyric', {
           currentCandidateKey,
         });
       } catch (error) {
-        if (requestSerial !== this.requestSerial) return;
+        if (!ownsRequest()) return;
         logger.error('LyricStore', 'Fetch lyrics failed', error, { hash: normalizedHash });
-        if (options?.preserveCurrent && this.lines.length > 0) {
+        if (shouldPreserveCurrentLyrics) {
           this.isLoading = false;
           this.loadedHash = normalizedHash;
           this.tips = '歌词已加载';
-          this.detailResolved = false;
           return;
         }
+        if (tryEmbeddedFallback()) return;
         this.clear(normalizedHash, '歌词加载失败');
       } finally {
         // 仅当当前在途标记仍属于本次请求时才清除，避免误清后续请求
-        if (inflightLyricHash === normalizedHash) inflightLyricHash = null;
+        if (inflightLyricRequest === request) inflightLyricRequest = null;
       }
     },
   },
@@ -1315,6 +1724,7 @@ export const useLyricStore = defineStore('lyric', {
       'timeOffsetMap',
       'globalTimeOffsetMs',
       'manualLyricMap',
+      'embeddedLyricSelectionMap',
     ],
   },
 });

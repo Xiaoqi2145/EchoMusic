@@ -24,7 +24,6 @@ import {
   type SetPlaybackQueueOptions,
 } from '@/stores/playlist';
 import { useToastStore } from '@/stores/toast';
-import { useSettingStore } from '@/stores/setting';
 import type { DiscoverItem } from '@/utils/mappers/discover';
 import { resolvePlayableQueue } from '@/utils/playback';
 import { getSongQualityTags, isPlayableSong } from '@/utils/song';
@@ -32,7 +31,6 @@ import { getSongQualityTags, isPlayableSong } from '@/utils/song';
 const playlistStore = usePlaylistStore();
 const playerStore = usePlayerStore();
 const toastStore = useToastStore();
-const settingStore = useSettingStore();
 
 const items = ref<DiscoverItem[]>([]);
 const activeIndex = ref(0);
@@ -74,7 +72,7 @@ const progressLabel = computed(() =>
 );
 const qualityTags = computed(() => {
   const song = currentSong.value;
-  return song ? getSongQualityTags(song.relateGoods, settingStore.viperTapeQualityEnabled) : [];
+  return song ? getSongQualityTags(song.relateGoods) : [];
 });
 
 const discoverQueueOptions = computed<SetPlaybackQueueOptions>(() => ({
@@ -349,7 +347,7 @@ onBeforeUnmount(() => {
       <Button
         class="action-icon discover-reel-refresh"
         variant="unstyled"
-        size="none"
+        size="icon"
         tooltip="换一批推荐"
         tooltip-side="bottom"
         :disabled="loading"
@@ -381,25 +379,21 @@ onBeforeUnmount(() => {
               {{ tag }}
             </span>
           </div>
-          <Tooltip :content="currentSong.name || currentSong.title" overflow-only>
-            <template #trigger>
-              <h2>
-                {{ currentSong.name || currentSong.title }}
-              </h2>
-            </template>
-          </Tooltip>
-          <Tooltip :content="currentSong.artist" overflow-only>
-            <template #trigger>
-              <p>{{ currentSong.artist }}</p>
-            </template>
-          </Tooltip>
-          <Tooltip v-if="currentSong.albumName" :content="currentSong.albumName" overflow-only>
-            <template #trigger>
-              <div class="discover-reel-album">
-                {{ currentSong.albumName }}
-              </div>
-            </template>
-          </Tooltip>
+          <Tooltip :content="currentSong.name || currentSong.title"
+            ><h2>
+              {{ currentSong.name || currentSong.title }}
+            </h2></Tooltip
+          >
+          <Tooltip :content="currentSong.artist"
+            ><p>
+              {{ currentSong.artist }}
+            </p></Tooltip
+          >
+          <Tooltip :content="currentSong.albumName" v-if="currentSong.albumName"
+            ><div class="discover-reel-album">
+              {{ currentSong.albumName }}
+            </div></Tooltip
+          >
         </section>
       </Transition>
 
@@ -407,7 +401,7 @@ onBeforeUnmount(() => {
         <Button
           class="action-icon discover-reel-action"
           variant="unstyled"
-          size="none"
+          size="icon"
           :disabled="!canGoPrev"
           tooltip="上一首"
           tooltip-side="left"
@@ -419,7 +413,7 @@ onBeforeUnmount(() => {
           class="action-icon discover-reel-action"
           :class="{ active: favorite }"
           variant="unstyled"
-          size="none"
+          size="icon"
           :disabled="actionBusy"
           :tooltip="favorite ? '取消收藏' : '收藏'"
           tooltip-side="left"
@@ -430,7 +424,7 @@ onBeforeUnmount(() => {
         <Button
           class="action-icon discover-reel-play"
           variant="unstyled"
-          size="none"
+          size="icon"
           :disabled="playbackBusy"
           :tooltip="isCurrentPlaying ? '暂停' : '播放'"
           tooltip-side="left"
@@ -446,7 +440,7 @@ onBeforeUnmount(() => {
         <Button
           class="action-icon discover-reel-action"
           variant="unstyled"
-          size="none"
+          size="icon"
           :disabled="!canGoNext"
           tooltip="下一首"
           tooltip-side="left"
@@ -537,11 +531,9 @@ onBeforeUnmount(() => {
 
 .discover-reel-refresh {
   display: inline-flex;
-  flex: 0 0 34px;
+  flex: 0 0 var(--button-height);
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
   border-radius: var(--radius-control);
   color: var(--color-text-secondary);
   background: transparent;
@@ -685,14 +677,8 @@ onBeforeUnmount(() => {
   color: var(--color-text-main);
 }
 
-.discover-reel-action {
-  width: 40px;
-  height: 40px;
-}
-
 .discover-reel-play {
-  width: 52px;
-  height: 52px;
+  --button-height: 52px;
   color: var(--color-text-main);
 }
 

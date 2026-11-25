@@ -1,21 +1,21 @@
 <script setup lang="ts">
-import Tooltip from '@/components/ui/Tooltip.vue';
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useSlots, watch } from 'vue';
+import { vTooltip } from '@/components/ui/tooltip';
+import { computed, nextTick, onBeforeUnmount, ref, useSlots, watch } from 'vue';
+import { useElementBounding } from '@vueuse/core';
 import Sortable from 'sortablejs';
 import Button from '@/components/ui/Button.vue';
 import Badge from '@/components/ui/Badge.vue';
 import { getPlayerBarBadgeTone } from './playerBarActions';
 import Popover from '@/components/ui/Popover.vue';
-import MvIcon from '@/components/ui/MvIcon.vue';
-import BarrageIcon from '@/components/ui/BarrageIcon.vue';
+import PlayModePopover from '@/components/player/PlayModePopover.vue';
 import CastPopover from '@/components/player/CastPopover.vue';
 import EffectPopover from '@/components/player/EffectPopover.vue';
 import QualityPopover from '@/components/player/QualityPopover.vue';
 import SleepTimerPopover from '@/components/player/SleepTimerPopover.vue';
 import SpeedPopover from '@/components/player/SpeedPopover.vue';
 import VolumePopover from '@/components/player/VolumePopover.vue';
-import PluginIcon from '@/plugins/PluginIcon.vue';
-import { iconChevronLeft, iconDots, iconSlidersHorizontal } from '@/icons';
+import PlayerBarActionIcon from './PlayerBarActionIcon.vue';
+import { iconChevronLeft, iconDots, iconLayoutBottombar } from '@/icons';
 import { useSettingStore } from '@/stores/setting';
 import {
   emptyPlayerBarLayout,
@@ -51,9 +51,22 @@ const open = ref(false);
 const editMode = ref(false);
 const isSorting = ref(false);
 const floatingAction = ref<ResolvedPlayerBarAction | null>(null);
-const floatingActionStyle = ref<Record<string, string>>({});
-const floatingActionRef = ref<HTMLElement | null>(null);
 const moreTriggerRef = ref<HTMLElement | null>(null);
+const floatingAnchorRef = ref<HTMLElement | null>(null);
+const floatingAnchorBounds = useElementBounding(floatingAnchorRef);
+const floatingActionStyle = computed(() => ({
+  left: `${Math.round(floatingAnchorRef.value ? floatingAnchorBounds.left.value : window.innerWidth - 48)}px`,
+  top: `${Math.round(floatingAnchorRef.value ? floatingAnchorBounds.top.value : window.innerHeight - 86)}px`,
+  width: `${Math.round(floatingAnchorBounds.width.value || 36)}px`,
+  height: `${Math.round(floatingAnchorBounds.height.value || 36)}px`,
+}));
+watch(
+  () => props.items,
+  () => {
+    if (floatingAction.value) floatingAnchorBounds.update();
+  },
+  { flush: 'post' },
+);
 const boardRef = ref<HTMLElement | null>(null);
 const editMenuRef = ref<HTMLElement | null>(null);
 const lockedEditMenuHeight = ref<number | null>(null);
@@ -70,20 +83,23 @@ const editMenuStyle = computed(() =>
 
 const closeFloatingPanels = () => {
   floatingAction.value = null;
+  floatingAnchorRef.value = null;
 };
 
-const popoverComponents = new Set(['sleep-timer', 'volume', 'speed', 'quality', 'effect', 'cast']);
+const popoverComponents = new Set([
+  'play-mode',
+  'sleep-timer',
+  'volume',
+  'speed',
+  'quality',
+  'effect',
+  'cast',
+]);
 
 const openFloatingAction = (item: ResolvedPlayerBarAction, event: MouseEvent) => {
   const target = event.currentTarget as HTMLElement | null;
-  const fallbackRect = target?.getBoundingClientRect();
-  const rect = moreTriggerRef.value?.getBoundingClientRect() ?? fallbackRect;
-  floatingActionStyle.value = {
-    left: `${Math.round(rect?.left ?? window.innerWidth - 48)}px`,
-    top: `${Math.round(rect?.top ?? window.innerHeight - 86)}px`,
-    width: `${Math.round(rect?.width ?? 36)}px`,
-    height: `${Math.round(rect?.height ?? 36)}px`,
-  };
+  floatingAnchorRef.value = moreTriggerRef.value ?? target;
+  floatingAnchorBounds.update();
   open.value = false;
   editMode.value = false;
   floatingAction.value = item;
@@ -107,16 +123,6 @@ const updateOpen = (value: boolean) => {
     editMode.value = false;
     lockedEditMenuHeight.value = null;
   }
-};
-
-const handleDocumentMousedown = (event: MouseEvent) => {
-  if (!floatingAction.value) return;
-  // Slot panels own dismissal, including temporary closure during verification.
-  if (!popoverComponents.has(floatingAction.value.component ?? '')) return;
-  const target = event.target as Node;
-  if (floatingActionRef.value?.contains(target)) return;
-  if (target instanceof Element && target.closest('.echo-popover-content')) return;
-  closeFloatingPanels();
 };
 
 const layoutZones: { value: PlayerBarPlacement; ariaLabel: string; label: string }[] = [
@@ -175,7 +181,7 @@ const restoreDraggedItem = () => {
   if (!dragOrigin) return;
   const { item, parent, nextSibling } = dragOrigin;
   dragOrigin = null;
-  // Restore Tooltip's fragment ownership before Vue removes or reorders it.
+  // Restore DOM ownership before Vue removes or reorders the dragged item.
   parent.insertBefore(item, nextSibling?.parentNode === parent ? nextSibling : null);
 };
 
@@ -236,8 +242,7 @@ const setupSortables = async () => {
         onEnd: (event) => {
           const key = event.item.dataset.playerbarKey;
           const placement = event.to.dataset.playerbarPlacementList as
-            | PlayerBarPlacement
-            | undefined;
+            PlayerBarPlacement | undefined;
           const keys = readBoardKeys();
           restoreDraggedItem();
           if (key && placement) saveBoardMove(key, placement, keys);
@@ -287,25 +292,20 @@ watch(
   { flush: 'post' },
 );
 
-onMounted(() => {
-  document.addEventListener('mousedown', handleDocumentMousedown);
-});
-
 onBeforeUnmount(() => {
   destroySortables();
-  document.removeEventListener('mousedown', handleDocumentMousedown);
 });
 </script>
 
 <template>
   <Popover
-    trigger="hover"
+    :show-arrow="false"
+    trigger="click"
     side="top"
-    align="end"
-    :side-offset="10"
+    align="center"
+    :side-offset="8"
     :delay="80"
     :duration="160"
-    :show-arrow="true"
     :content-class="popoverClass"
     :open="open"
     @update:open="updateOpen"
@@ -317,69 +317,58 @@ onBeforeUnmount(() => {
           variant="unstyled"
           size="none"
           type="button"
-          class="playerbar-more-trigger"
+          class="playback-action playerbar-more-trigger hover:scale-110 active:scale-90"
+          :tooltip="editMode ? '编辑播放栏布局' : '更多功能'"
           aria-label="更多"
         >
           <Icon :icon="iconDots" width="20" height="20" />
         </Button>
       </span>
     </template>
-
     <div v-if="!editMode" class="playerbar-more-menu" aria-label="播放栏更多功能">
       <div class="playerbar-more-heading">
         <span>更多功能</span>
         <div class="playerbar-more-heading-actions">
-          <Tooltip content="编辑播放栏布局">
-            <template #trigger>
-              <button
-                type="button"
-                class="action-icon playerbar-edit-entry app-focus-ring-soft"
-                aria-label="编辑播放栏布局"
-                @click="editMode = true"
-              >
-                <Icon :icon="iconSlidersHorizontal" width="16" height="16" />
-              </button>
-            </template>
-          </Tooltip>
+          <button
+            v-tooltip="'编辑播放栏布局'"
+            type="button"
+            class="action-icon playerbar-edit-entry app-focus-ring-soft echo-button-sized echo-button-icon"
+            aria-label="编辑播放栏布局"
+            @click="editMode = true"
+          >
+            <Icon :icon="iconLayoutBottombar" width="16" height="16" />
+          </button>
         </div>
       </div>
-
       <div v-if="visibleMenuItems.length" class="playerbar-use-grid">
-        <Tooltip
+        <button
+          v-tooltip="item.tooltip && item.tooltip !== item.title ? item.tooltip : undefined"
           v-for="item in visibleMenuItems"
           :key="item.key"
-          :content="item.tooltip && item.tooltip !== item.title ? item.tooltip : undefined"
+          type="button"
+          class="playerbar-use-item app-focus-ring-soft"
+          :class="{ disabled: item.disabled }"
+          :disabled="item.disabled"
+          :aria-label="item.tooltip && item.tooltip !== item.title ? item.tooltip : item.title"
+          @click="activate(item, $event)"
         >
-          <template #trigger>
-            <button
-              type="button"
-              class="playerbar-use-item app-focus-ring-soft"
-              :class="{ disabled: item.disabled }"
-              :disabled="item.disabled"
-              :aria-label="item.tooltip && item.tooltip !== item.title ? item.tooltip : item.title"
-              @click="activate(item, $event)"
-            >
-              <span class="playerbar-use-icon">
-                <MvIcon v-if="item.key === 'mv'" class="w-[19px] h-[19px]" />
-                <BarrageIcon v-else-if="item.component === 'barrage'" width="19" height="19" />
-                <PluginIcon v-else :icon="item.icon" :width="19" :height="19" />
-              </span>
-              <span class="playerbar-use-title">{{ item.title }}</span>
-              <Badge
-                v-if="item.visibleBadge"
-                :count="item.visibleBadge"
-                :tone="getPlayerBarBadgeTone(item.key, item.visibleBadge)"
-                :title="item.visibleBadge"
-                class="playerbar-more-badge"
-              />
-            </button>
-          </template>
-        </Tooltip>
+          <span
+            class="playerbar-use-icon"
+            :class="{ 'is-favorite': item.key === 'favorite' && item.active }"
+          >
+            <PlayerBarActionIcon :item="item" :width="19" :height="19" />
+          </span>
+          <span class="playerbar-use-title">{{ item.title }}</span>
+          <Badge
+            v-if="item.visibleBadge"
+            :count="item.visibleBadge"
+            :tone="getPlayerBarBadgeTone(item.key, item.visibleBadge)"
+            class="playerbar-more-badge"
+          />
+        </button>
       </div>
-
       <p v-else class="playerbar-more-empty">暂无收纳功能</p>
     </div>
-
     <div
       v-else
       ref="editMenuRef"
@@ -391,7 +380,7 @@ onBeforeUnmount(() => {
         <div class="playerbar-more-heading-actions">
           <Button
             variant="ghost"
-            size="none"
+            size="icon"
             class="playerbar-edit-entry"
             aria-label="返回更多功能"
             tooltip="返回更多功能"
@@ -404,37 +393,35 @@ onBeforeUnmount(() => {
         <div class="playerbar-more-heading-actions">
           <button
             type="button"
-            class="playerbar-reset soft-secondary-action app-focus-ring-soft"
+            class="playerbar-reset soft-secondary-action app-focus-ring-soft echo-button-sized echo-button-standard"
             @click="settings.playerBarLayout = emptyPlayerBarLayout()"
           >
             恢复默认
           </button>
         </div>
       </div>
-
       <p class="playerbar-layout-hint">拖动按钮调整位置，上方复选框控制徽标显示。</p>
-
       <div ref="boardRef" class="playerbar-layout-board" aria-label="播放栏按钮布局">
         <div class="playerbar-layout-preview">
           <div class="playerbar-skeleton-left" aria-hidden="true">
-            <span class="playerbar-skeleton-cover"></span>
+            <span class="playerbar-skeleton-cover"> </span>
             <span class="playerbar-skeleton-lines">
-              <span></span>
-              <span></span>
+              <span> </span>
+              <span> </span>
             </span>
           </div>
           <div class="playerbar-skeleton-center" aria-hidden="true">
             <span class="playerbar-skeleton-controls">
-              <span></span>
-              <span></span>
-              <span></span>
+              <span> </span>
+              <span> </span>
+              <span> </span>
             </span>
-            <span class="playerbar-skeleton-progress"></span>
+            <span class="playerbar-skeleton-progress"> </span>
           </div>
           <div class="playerbar-skeleton-right" aria-hidden="true">
-            <span></span>
-            <span></span>
-            <span></span>
+            <span> </span>
+            <span> </span>
+            <span> </span>
           </div>
           <template v-for="zone in previewLayoutZones" :key="zone.value">
             <div class="playerbar-layout-zone" :class="`zone-${zone.value}`">
@@ -444,59 +431,49 @@ onBeforeUnmount(() => {
                 :data-playerbar-placement-list="zone.value"
                 :aria-label="zone.ariaLabel"
               >
-                <Tooltip
+                <div
+                  v-tooltip="
+                    item.tooltip && item.tooltip !== item.title ? item.tooltip : item.title
+                  "
                   v-for="(item, index) in groupedItems[zone.value]"
                   :key="item.key"
-                  :content="item.tooltip && item.tooltip !== item.title ? item.tooltip : item.title"
+                  role="button"
+                  tabindex="0"
+                  class="playerbar-layout-chip app-focus-ring-soft"
+                  :class="{ disabled: item.disabled }"
+                  :data-playerbar-key="item.key"
+                  :aria-label="item.title"
+                  @keydown="reorderByKeyboard($event, item, zone.value, index)"
                 >
-                  <template #trigger>
-                    <div
-                      role="button"
-                      tabindex="0"
-                      class="playerbar-layout-chip app-focus-ring-soft"
-                      :class="{ disabled: item.disabled }"
-                      :data-playerbar-key="item.key"
-                      :aria-label="item.title"
-                      @keydown="reorderByKeyboard($event, item, zone.value, index)"
-                    >
-                      <span class="playerbar-chip-icon">
-                        <MvIcon v-if="item.key === 'mv'" class="w-[18px] h-[18px]" />
-                        <BarrageIcon
-                          v-else-if="item.component === 'barrage'"
-                          width="18"
-                          height="18"
-                        />
-                        <PluginIcon v-else :icon="item.icon" :width="18" :height="18" />
-                      </span>
-                      <span class="playerbar-chip-title">{{ item.title }}</span>
-                      <Tooltip
-                        v-if="badgeControlForItem(item)"
-                        :content="badgeControlLabel(badgeControlForItem(item)!)"
-                      >
-                        <template #trigger>
-                          <button
-                            type="button"
-                            class="playerbar-chip-badge-check app-focus-ring-soft"
-                            :class="{ active: badgeControlForItem(item)?.active }"
-                            :aria-pressed="badgeControlForItem(item)?.active"
-                            :aria-label="badgeControlLabel(badgeControlForItem(item)!)"
-                            @pointerdown.stop
-                            @mousedown.stop
-                            @click.stop="badgeControlForItem(item)?.toggle()"
-                          >
-                            <span class="playerbar-chip-check-box" aria-hidden="true"></span>
-                            <span class="playerbar-chip-badge-label">徽标</span>
-                          </button>
-                        </template>
-                      </Tooltip>
-                    </div>
-                  </template>
-                </Tooltip>
+                  <span
+                    class="playerbar-chip-icon"
+                    :class="{ 'is-favorite': item.key === 'favorite' && item.active }"
+                  >
+                    <PlayerBarActionIcon :item="item" :width="18" :height="18" />
+                  </span>
+                  <span class="playerbar-chip-title">{{ item.title }}</span>
+                  <button
+                    v-tooltip="badgeControlLabel(badgeControlForItem(item)!)"
+                    v-if="badgeControlForItem(item)"
+                    type="button"
+                    class="playerbar-chip-badge-check app-focus-ring-soft"
+                    :class="{ active: badgeControlForItem(item)?.active }"
+                    :aria-pressed="badgeControlForItem(item)?.active"
+                    :aria-label="badgeControlLabel(badgeControlForItem(item)!)"
+                    @pointerdown.stop
+                    @mousedown.stop
+                    @click.stop="badgeControlForItem(item)?.toggle()"
+                  >
+                    <span class="playerbar-chip-check-box" aria-hidden="true"> </span>
+                    <span class="playerbar-chip-badge-label">徽标</span>
+                  </button>
+                </div>
                 <span
                   v-if="!groupedItems[zone.value].length"
                   class="playerbar-layout-empty"
                   aria-hidden="true"
-                ></span>
+                >
+                </span>
               </div>
             </div>
           </template>
@@ -509,112 +486,95 @@ onBeforeUnmount(() => {
               data-playerbar-placement-list="more"
               aria-label="更多菜单按钮"
             >
-              <Tooltip
+              <div
+                v-tooltip="item.tooltip && item.tooltip !== item.title ? item.tooltip : item.title"
                 v-for="(item, index) in groupedItems.more"
                 :key="item.key"
-                :content="item.tooltip && item.tooltip !== item.title ? item.tooltip : item.title"
+                role="button"
+                tabindex="0"
+                class="playerbar-layout-chip app-focus-ring-soft"
+                :class="{ disabled: item.disabled }"
+                :data-playerbar-key="item.key"
+                :aria-label="item.title"
+                @keydown="reorderByKeyboard($event, item, 'more', index)"
               >
-                <template #trigger>
-                  <div
-                    role="button"
-                    tabindex="0"
-                    class="playerbar-layout-chip app-focus-ring-soft"
-                    :class="{ disabled: item.disabled }"
-                    :data-playerbar-key="item.key"
-                    :aria-label="item.title"
-                    @keydown="reorderByKeyboard($event, item, 'more', index)"
-                  >
-                    <span class="playerbar-chip-icon">
-                      <MvIcon v-if="item.key === 'mv'" class="w-[18px] h-[18px]" />
-                      <BarrageIcon
-                        v-else-if="item.component === 'barrage'"
-                        width="18"
-                        height="18"
-                      />
-                      <PluginIcon v-else :icon="item.icon" :width="18" :height="18" />
-                    </span>
-                    <span class="playerbar-chip-title">{{ item.title }}</span>
-                    <Tooltip
-                      v-if="badgeControlForItem(item)"
-                      :content="badgeControlLabel(badgeControlForItem(item)!)"
-                    >
-                      <template #trigger>
-                        <button
-                          type="button"
-                          class="playerbar-chip-badge-check app-focus-ring-soft"
-                          :class="{ active: badgeControlForItem(item)?.active }"
-                          :aria-pressed="badgeControlForItem(item)?.active"
-                          :aria-label="badgeControlLabel(badgeControlForItem(item)!)"
-                          @pointerdown.stop
-                          @mousedown.stop
-                          @click.stop="badgeControlForItem(item)?.toggle()"
-                        >
-                          <span class="playerbar-chip-check-box" aria-hidden="true"></span>
-                          <span class="playerbar-chip-badge-label">徽标</span>
-                        </button>
-                      </template>
-                    </Tooltip>
-                  </div>
-                </template>
-              </Tooltip>
+                <span
+                  class="playerbar-chip-icon"
+                  :class="{ 'is-favorite': item.key === 'favorite' && item.active }"
+                >
+                  <PlayerBarActionIcon :item="item" :width="18" :height="18" />
+                </span>
+                <span class="playerbar-chip-title">{{ item.title }}</span>
+                <button
+                  v-tooltip="badgeControlLabel(badgeControlForItem(item)!)"
+                  v-if="badgeControlForItem(item)"
+                  type="button"
+                  class="playerbar-chip-badge-check app-focus-ring-soft"
+                  :class="{ active: badgeControlForItem(item)?.active }"
+                  :aria-pressed="badgeControlForItem(item)?.active"
+                  :aria-label="badgeControlLabel(badgeControlForItem(item)!)"
+                  @pointerdown.stop
+                  @mousedown.stop
+                  @click.stop="badgeControlForItem(item)?.toggle()"
+                >
+                  <span class="playerbar-chip-check-box" aria-hidden="true"> </span>
+                  <span class="playerbar-chip-badge-label">徽标</span>
+                </button>
+              </div>
               <span
                 v-if="!groupedItems.more.length"
                 class="playerbar-layout-empty"
                 aria-hidden="true"
-              ></span>
+              >
+              </span>
             </div>
           </div>
         </div>
       </div>
-
       <p v-if="!visibleItems.length" class="playerbar-more-empty">暂无可用操作</p>
     </div>
   </Popover>
-
   <Teleport to="body">
     <Transition name="popover-fade">
       <div
         v-if="floatingAction"
-        ref="floatingActionRef"
         class="playerbar-action-popover-proxy"
         :style="floatingActionStyle"
         @mousedown.stop
       >
-        <CastPopover
-          v-if="floatingAction.component === 'cast'"
+        <PlayModePopover
+          v-if="floatingAction.component === 'play-mode'"
           :open="true"
-          :show-arrow="true"
-          hover-close
+          @update:open="!$event && closeFloatingPanels()"
+        />
+        <CastPopover
+          v-else-if="floatingAction.component === 'cast'"
+          :open="true"
           @update:open="!$event && closeFloatingPanels()"
         />
         <SleepTimerPopover
           v-else-if="floatingAction.component === 'sleep-timer'"
           :open="true"
-          :show-arrow="true"
           @update:open="!$event && closeFloatingPanels()"
         />
         <VolumePopover
           v-else-if="floatingAction.component === 'volume'"
           :open="true"
-          :show-arrow="true"
           @update:open="!$event && closeFloatingPanels()"
         />
         <SpeedPopover
           v-else-if="floatingAction.component === 'speed'"
           :open="true"
-          :show-arrow="true"
           @update:open="!$event && closeFloatingPanels()"
         />
         <QualityPopover
           v-else-if="floatingAction.component === 'quality'"
           :open="true"
-          :show-arrow="true"
           @update:open="!$event && closeFloatingPanels()"
         />
         <EffectPopover
           v-else-if="floatingAction.component === 'effect'"
           :open="true"
-          :show-arrow="true"
           @update:open="!$event && closeFloatingPanels()"
         />
         <slot v-else name="floating-action" :item="floatingAction" :close="closeFloatingPanels" />
@@ -635,7 +595,7 @@ onBeforeUnmount(() => {
   color: var(--icon-main);
   transition:
     color var(--motion-duration-fast) var(--motion-ease-standard),
-    background-color var(--motion-duration-fast) var(--motion-ease-standard);
+    scale var(--motion-duration-fast) var(--motion-ease-standard);
 }
 
 .playerbar-more-anchor {
@@ -645,7 +605,6 @@ onBeforeUnmount(() => {
 .playerbar-more-trigger:hover,
 .playerbar-more-trigger[aria-expanded='true'] {
   color: var(--color-primary-text);
-  background: var(--control-hover-bg);
 }
 </style>
 
@@ -706,8 +665,6 @@ onBeforeUnmount(() => {
 }
 
 .playerbar-reset {
-  min-height: 28px;
-  padding: 4px 8px;
   border-radius: var(--radius-control);
   font-size: 12px;
   font-weight: 500;
@@ -715,8 +672,6 @@ onBeforeUnmount(() => {
 
 .playerbar-edit-entry {
   display: inline-flex;
-  width: 28px;
-  height: 28px;
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-control);
@@ -768,6 +723,11 @@ onBeforeUnmount(() => {
 
 .playerbar-use-item.disabled {
   opacity: 0.56;
+}
+
+.playerbar-use-icon.is-favorite,
+.playerbar-chip-icon.is-favorite {
+  color: var(--state-danger);
 }
 
 .playerbar-use-icon {

@@ -38,6 +38,8 @@ interface RequestConfig {
   data?: any;
   headers?: Record<string, string>;
   skipKugouVerification?: boolean;
+  /** 登录另一账号时排除当前用户凭证，继续携带本机设备身份。 */
+  skipUserAuth?: boolean;
 }
 
 interface InternalRequestOptions {
@@ -83,7 +85,7 @@ const summarizeApiBody = (body: unknown): Record<string, unknown> => {
 /**
  * 构建 Authorization header（复现原请求拦截器逻辑）
  */
-export const buildAuthHeader = (skipAuth = false): string => {
+export const buildAuthHeader = (skipAuth = false, skipUserAuth = false): string => {
   if (skipAuth) return '';
 
   const authParts: string[] = [];
@@ -91,7 +93,7 @@ export const buildAuthHeader = (skipAuth = false): string => {
   const deviceStore = useDeviceStore();
 
   // 注入用户信息
-  if (userStore.info) {
+  if (!skipUserAuth && userStore.info) {
     if (userStore.info.token) authParts.push(`token=${userStore.info.token}`);
     if (userStore.info.userid) authParts.push(`userid=${userStore.info.userid}`);
     if (userStore.info.t1) authParts.push(`t1=${userStore.info.t1}`);
@@ -159,6 +161,12 @@ const getKugouVerificationChallenge = (
   const bodyRecord =
     body && typeof body === 'object' ? (body as Record<string, unknown>) : undefined;
 
+  // 与 server/util/request.js 的附加逻辑对齐：上游返回 ssa-code 响应头时，
+  // server 无论请求成功（status=200）还是失败（status=502）都会把验证码写入
+  // body.ssaCode，并保留 ssa-code 响应头。因此只以验证标识是否存在判定，
+  // 不再用 body.status 推断失败——成功响应同样可能需要二次验证，
+  // 而缺少 status 字段的响应也不应被误判为挑战。
+  // 既有 error_code=20028（需要二次验证）的响应会携带 ssaCode，仍会命中此逻辑。
   // 这里只读取验证事件；服务端附加的 sid/edt 是模拟值，不是上游返回的凭证。
   const eventId =
     bodyRecord?.ssaCode ||
@@ -168,10 +176,6 @@ const getKugouVerificationChallenge = (
     '';
   const normalizedEventId = String(eventId || '').trim();
   if (!normalizedEventId) return null;
-
-  const errorCode = Number(bodyRecord?.error_code ?? 0);
-  const failed = Number(bodyRecord?.status ?? 0) === 0;
-  if (errorCode !== 20028 && !failed) return null;
 
   return {
     eventId: normalizedEventId,
@@ -197,7 +201,7 @@ const ipcRequest = async (
   const skipKugouVerification = Boolean(config?.skipKugouVerification);
 
   // 请求拦截：注入 Authorization
-  const auth = buildAuthHeader(skipAuth);
+  const auth = buildAuthHeader(skipAuth, config?.skipUserAuth);
   if (auth) {
     headers['Authorization'] = auth;
   }
@@ -288,14 +292,14 @@ const ipcRequest = async (
   }
 
   const statusTag = response.status >= 400 ? '✗' : '✓';
-  const headerEntries = Object.entries(headers).filter(([k]) => k !== 'Authorization');
-  const bodySummary = summarizeApiBody(response.body);
-  const baseLine = `${statusTag} [${method}] ${fullUrl} status=${response.status} time=${elapsed}ms summary=${stringifyForLog(
-    bodySummary,
-    600,
-  )}`;
 
   if (response.status >= 400) {
+    // 400+ 为低频路径：完整摘要 + 响应体都值得计算
+    const bodySummary = summarizeApiBody(response.body);
+    const baseLine = `${statusTag} [${method}] ${fullUrl} status=${response.status} time=${elapsed}ms summary=${stringifyForLog(
+      bodySummary,
+      600,
+    )}`;
     const requestBodyLine =
       config?.data !== undefined ? `\n  ├─ Body: ${stringifyForLog(config.data, 800)}` : '';
     logger.warn(
@@ -303,9 +307,19 @@ const ipcRequest = async (
       `${baseLine}${requestBodyLine}\n  └─ Response: ${stringifyForLog(response.body, 800)}`,
     );
   } else {
-    logger.debug('API', baseLine);
+    // 摘要含全量 JSON.stringify 体积测量，仅在 debug 级别真正会输出时才计算，
+    // 避免每次 API 响应在默认日志级别下白付 0.5–5MB 序列化的开销
+    if (logger.isEnabled('debug')) {
+      const bodySummary = summarizeApiBody(response.body);
+      const baseLine = `${statusTag} [${method}] ${fullUrl} status=${response.status} time=${elapsed}ms summary=${stringifyForLog(
+        bodySummary,
+        600,
+      )}`;
+      logger.debug('API', baseLine);
+    }
     const shouldLogBody = logger.settings().apiResponseBody || logger.isEnabled('verbose');
     if (shouldLogBody) {
+      const headerEntries = Object.entries(headers).filter(([k]) => k !== 'Authorization');
       const lines = [
         `${statusTag} [${method}] ${fullUrl}`,
         `  ├─ Auth: ${auth ? 'yes' : 'none'}`,
@@ -329,7 +343,7 @@ const ipcRequest = async (
   }
 
   // 响应拦截：auth 过期检测。Mock 短路响应不是真实上游结果，不能据此弹登录过期。
-  if (!response.mocked && isCurrentSession()) {
+  if (!config?.skipUserAuth && !response.mocked && isCurrentSession()) {
     handleAuthExpired(url, response.status, response.body);
   }
 
@@ -362,7 +376,11 @@ const ipcRequest = async (
             return ipcRequest(
               'GET',
               verifyUrl,
-              { params: verifyParams, skipKugouVerification: true },
+              {
+                params: verifyParams,
+                skipKugouVerification: true,
+                skipUserAuth: config?.skipUserAuth,
+              },
               { origin, isCurrentSession },
             );
           },

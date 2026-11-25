@@ -1,3 +1,5 @@
+import { userIdentity } from './helpers/user-identity.mjs';
+import { userSessionWatch } from './helpers/user-session.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -25,6 +27,15 @@ new Function(
     { loader: 'ts', format: 'cjs' },
   ).code,
 )(sessionModule, sessionModule.exports);
+const vipModule = { exports: {} };
+new Function(
+  'module',
+  'exports',
+  transformSync(
+    readFileSync(new URL('../src/renderer/utils/accountVip.ts', import.meta.url), 'utf8'),
+    { loader: 'ts', format: 'cjs' },
+  ).code,
+)(vipModule, vipModule.exports);
 const deferred = () => {
   let resolve;
   const promise = new Promise((done) => {
@@ -76,6 +87,9 @@ function fixture() {
   const deps = {
     vue: { ...vue, onMounted() {}, onUnmounted() {} },
     '@/utils/userSession': sessionModule.exports,
+    '@/utils/accountVip': vipModule.exports,
+    '@/utils/userIdentity': userIdentity,
+    '@/utils/watchUserSession': userSessionWatch,
     'vue-router': { useRouter: () => ({}) },
     '@/stores/setting': {
       useSettingStore: () => ({ autoReceiveVip: false, vipClaimEnabled: false }),
@@ -94,6 +108,7 @@ function fixture() {
     '@/utils/logger': { error() {} },
     '@/api/user': api,
     '@/utils/cover': { normalizeCoverUrl: (value) => value },
+    '@/components/ui/tooltip': { vTooltip: {} },
     '@/icons': {},
     '../../shared/birthday': {},
     '../../shared/profileStats': {},

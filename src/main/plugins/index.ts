@@ -1,11 +1,11 @@
 import { findInstalledPluginCatalogTags } from '../../shared/pluginSource';
+import { getPluginResources, peekPluginResources } from './resources';
+import { recoverInstallTransactions, withInstallLock } from './installTransaction';
 import { app, shell, type WebContents } from 'electron';
 import { statSync } from 'fs';
 import fs from 'fs/promises';
-import { createHash } from 'crypto';
 import { tmpdir } from 'os';
 import { extname, isAbsolute, join, resolve } from 'path';
-import { coerce as semverCoerce, gt as semverGt, valid as semverValid } from 'semver';
 import type {
   EchoPluginDescriptor,
   EchoPluginManifest,
@@ -56,6 +56,7 @@ import {
   applyGithubAcceleratorUrl as applyGithubProxyUrl,
   runGithubAcceleratorFallback,
 } from '../../shared/githubAccelerator';
+import { attachFetchErrorContext, classifyNetworkError } from '../../shared/networkErrorClassifier';
 import { getKvStorage } from '../storage/kv';
 import { onKvChange } from '../storage/kvEvents';
 import { createPluginMetadataRegistry } from './metadata';
@@ -72,7 +73,6 @@ import {
   PLUGIN_MANIFEST_FILE,
   PLUGIN_MARKETPLACE_CACHE_KEY,
   PLUGIN_MARKETPLACE_CACHE_VERSION,
-  PLUGIN_MARKETPLACE_DOWNLOAD_TIMEOUT_MS,
   PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS,
   PLUGIN_MARKETPLACE_INDEX_FILE,
   PLUGIN_MARKETPLACE_SOURCES_KEY,
@@ -86,6 +86,7 @@ import {
   appendUrlCacheKey,
   getEchoMusicCompatibility,
   getManifestIconSource,
+  isMarketplaceUpdateAvailable,
   isSupportedPluginImage,
   toDescriptor,
   validateManifest,
@@ -182,26 +183,39 @@ const compareInstalledPlugins = (
 
 const pluginProcessSessionId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-const accessRevokedListeners = new Set<(pluginIds: string[]) => void>();
+const accessRevokedListeners = new Set<(pluginIds: string[]) => void | Promise<void>>();
 const resourceCleanup = new Map<string, Promise<void>>();
 const revokePluginAccess = (pluginIds: string[]) => {
-  for (const listener of accessRevokedListeners) listener(pluginIds);
+  const listenerCleanup = [...accessRevokedListeners].map((listener) =>
+    (() => {
+      try {
+        return Promise.resolve(listener(pluginIds));
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    })(),
+  );
   for (const pluginId of pluginIds) {
     pluginTcpManager.closeAll({ pluginId });
     closePluginSqliteDatabases(pluginId);
-    const cleanup = Promise.allSettled([
+    const cleanup = Promise.all([
+      Promise.all(listenerCleanup),
       resourceCleanup.get(pluginId),
-      closePluginWindows(pluginId),
-      closePluginWebServer(pluginId),
-      terminatePluginProcesses(pluginId),
+      Promise.allSettled([
+        closePluginWindows(pluginId),
+        closePluginWebServer(pluginId),
+        terminatePluginProcesses(pluginId),
+      ]),
     ]).then(() => {});
     resourceCleanup.set(pluginId, cleanup);
-    void cleanup.finally(() => {
-      if (resourceCleanup.get(pluginId) === cleanup) resourceCleanup.delete(pluginId);
-    });
+    void cleanup
+      .finally(() => {
+        if (resourceCleanup.get(pluginId) === cleanup) resourceCleanup.delete(pluginId);
+      })
+      .catch(() => {});
   }
 };
-export const onPluginAccessRevoked = (listener: (pluginIds: string[]) => void) => {
+export const onPluginAccessRevoked = (listener: (pluginIds: string[]) => void | Promise<void>) => {
   accessRevokedListeners.add(listener);
   return () => accessRevokedListeners.delete(listener);
 };
@@ -572,9 +586,41 @@ export const reportPluginRendererFailure = (
 };
 
 let discoveredInstallTimes: PluginInstallTimes = {};
+let installRecovery: Promise<void> | undefined;
+const snapshotInstallationMetadata = (id: string) => ({
+  id,
+  enabled: getEnabledState()[id],
+  source: getKvStorage().get(getPluginInstallSourceKey(id)),
+  tags: getKvStorage().get(getPluginTagsKey(id)),
+  installedAt: getPluginInstallTimes()[id],
+});
+const restoreInstallationMetadata = async (id: string, value: unknown) => {
+  const data = value as ReturnType<typeof snapshotInstallationMetadata> | undefined;
+  if (!data) return;
+  for (const [key, saved] of [
+    [getPluginInstallSourceKey(id), data.source],
+    [getPluginTagsKey(id), data.tags],
+  ] as const) {
+    if (saved == null) getKvStorage().delete(key);
+    else getKvStorage().set(key, saved);
+  }
+  const times = getPluginInstallTimes();
+  if (data.installedAt) times[id] = data.installedAt;
+  else delete times[id];
+  setPluginInstallTimes(times);
+  const enabled = { ...getEnabledState() };
+  if (data.enabled === undefined) delete enabled[id];
+  else enabled[id] = data.enabled;
+  setEnabledState(enabled);
+};
 const scanPluginDescriptors = async (): Promise<EchoPluginDescriptor[]> => {
   const root = getPluginRoot();
   await fs.mkdir(root, { recursive: true });
+  installRecovery ??= recoverInstallTransactions(root, async (target, metadata) => {
+    const id = (metadata as { id?: string })?.id ?? target.split(/[\\/]/).pop()!;
+    await restoreInstallationMetadata(id, metadata);
+  });
+  await installRecovery;
   const enabledState = getEnabledState();
   const installTimes = getPluginInstallTimes();
   const plugins: EchoPluginDescriptor[] = [];
@@ -589,8 +635,7 @@ const scanPluginDescriptors = async (): Promise<EchoPluginDescriptor[]> => {
     try {
       const descriptor = await toDescriptor(directory, entry.name, enabledState);
       const source = getKvStorage().get(getPluginInstallSourceKey(descriptor.id)) as
-        | EchoPluginDescriptor['installSource']
-        | null;
+        EchoPluginDescriptor['installSource'] | null;
       if (source?.kind === 'local' || source?.kind === 'marketplace') {
         descriptor.installSource = source;
       }
@@ -1230,39 +1275,6 @@ const fetchWithTimeout = async (
   }
 };
 
-const runWithTimeout = async <T>(
-  task: Promise<T>,
-  timeoutMs: number,
-  timeoutMessage: string,
-  lateFailureSource: string,
-) => {
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const guardedTask = task.catch((error) => {
-    if (timedOut) {
-      log.warn('[PluginMarketplace] late async failure after timeout', {
-        source: lateFailureSource,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-    throw error;
-  });
-
-  try {
-    return await Promise.race([
-      guardedTask,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          reject(new Error(timeoutMessage));
-        }, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-};
-
 const normalizeMarketplaceSource = (
   source: Partial<PluginMarketplaceSource> | null | undefined,
 ): PluginMarketplaceSource | null => {
@@ -1285,6 +1297,7 @@ const normalizeMarketplaceSource = (
     updatedAt: Number(source?.updatedAt) || now,
     lastFetchedAt: Number(source?.lastFetchedAt) || 0,
     lastError: String(source?.lastError || ''),
+    lastErrorDetail: source?.lastErrorDetail ?? null,
   };
 };
 
@@ -1310,13 +1323,14 @@ const pluginInstaller = createPluginInstaller({
   getEnabledState,
   isSafePackagePath: isSafeMarketplacePackagePath,
   normalizePackagePath: normalizeMarketplacePackagePath,
-  runWithTimeout,
   setEnabledState,
   setPluginInstalledAt,
   setPluginInstallSource,
   setPluginTags,
   terminatePluginProcesses,
   withMetadataMutation: withPluginMetadataMutation,
+  snapshotMetadata: snapshotInstallationMetadata,
+  restoreMetadata: restoreInstallationMetadata,
 });
 
 const {
@@ -1575,14 +1589,24 @@ const fetchMarketplaceText = async (url: string, githubProxyUrl?: string, forceN
     headers.Pragma = 'no-cache';
   }
   const fetchText = async (targetUrl: string) => {
-    const response = await fetchWithTimeout(
-      targetUrl,
-      { headers },
-      PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS,
-      '插件源请求超时，请检查网络或 GitHub 加速地址',
-    );
-    if (!response.ok) throw new Error(`请求失败 (${response.status})`);
-    return response.text();
+    try {
+      const response = await fetchWithTimeout(
+        targetUrl,
+        { headers },
+        PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS,
+        '插件源请求超时，请检查网络或 GitHub 加速地址',
+      );
+      if (!response.ok) {
+        throw attachFetchErrorContext(new Error(`请求失败 (${response.status})`), {
+          statusCode: response.status,
+          failedUrl: targetUrl,
+        });
+      }
+      return await response.text();
+    } catch (error) {
+      // 附带实际失败的 URL，供错误分类与「显示详情」弹窗展示。
+      throw attachFetchErrorContext(error, { failedUrl: targetUrl });
+    }
   };
   return runGithubAcceleratorFallback({
     acceleratorEnabled: acceleratedUrl !== bustedUrl,
@@ -1685,6 +1709,8 @@ const fetchMarketplaceSourceCatalog = async (
           result.failedCount > 0
             ? `部分插件刷新失败，已使用缓存 ${result.recoveredCount}/${result.failedCount}`
             : '',
+        // 刷新成功（或仅部分插件降级）后清除网络错误详情，避免残留旧的失败记录。
+        lastErrorDetail: null,
       },
       plugins: result.plugins.map((plugin) => ({
         ...plugin,
@@ -1692,10 +1718,13 @@ const fetchMarketplaceSourceCatalog = async (
       })),
     };
   } catch (error) {
+    // 将原始错误分类为友好文案，原始信息保留在 lastErrorDetail 供「显示详情」弹窗查看。
+    const detail = classifyNetworkError(error, { url: source.url });
     return {
       source: {
         ...source,
-        lastError: error instanceof Error ? error.message : '插件源刷新失败',
+        lastError: detail.title,
+        lastErrorDetail: detail,
         updatedAt: Date.now(),
       },
       plugins: previousPlugins
@@ -1707,16 +1736,6 @@ const fetchMarketplaceSourceCatalog = async (
         })),
     };
   }
-};
-
-const getComparableVersion = (value: string) =>
-  semverValid(value) ?? semverCoerce(value)?.version ?? '';
-
-const isMarketplaceVersionGreater = (candidate: string, current: string) => {
-  const nextVersion = getComparableVersion(candidate);
-  const currentVersion = getComparableVersion(current);
-  if (nextVersion && currentVersion) return semverGt(nextVersion, currentVersion);
-  return candidate.localeCompare(current, undefined, { numeric: true, sensitivity: 'base' }) > 0;
 };
 
 const hydrateMarketplacePlugins = async (
@@ -1735,15 +1754,17 @@ const hydrateMarketplacePlugins = async (
     .filter((plugin) => enabledSourceIds.has(plugin.sourceId))
     .map((plugin) => {
       const installed = installedById.get(plugin.id);
+      const compatibility = getEchoMusicCompatibility(plugin.manifest);
       return {
         ...plugin,
         iconUrl: applyGithubProxyUrl(plugin.iconUrl, githubProxyUrl),
         installed: Boolean(installed),
         installedVersion: installed?.version ?? '',
         updateAvailable: installed
-          ? isMarketplaceVersionGreater(plugin.version, installed.version)
+          ? // 目录版本不兼容（主程序版本或平台）时不视为可更新，由兼容性提示统一解释
+            isMarketplaceUpdateAvailable(compatibility, plugin.version, installed.version)
           : false,
-        compatibility: getEchoMusicCompatibility(plugin.manifest),
+        compatibility,
         stats: getEmptyMarketplaceStats(),
       };
     });
@@ -1922,7 +1943,13 @@ export const listPluginMarketplace = async (
     if (replacements.size) setMarketplaceCache(cache);
     nextSources = sources.map((source) => {
       const result = fetched.find((item) => item.source.id === source.id);
-      return result ? { ...source, lastError: result.source.lastError } : source;
+      return result
+        ? {
+            ...source,
+            lastError: result.source.lastError,
+            lastErrorDetail: result.source.lastErrorDetail ?? null,
+          }
+        : source;
     });
     log.info('[PluginUpdates] installed plugin check finished', {
       installedCount: installedIds.size,
@@ -1989,21 +2016,15 @@ const downloadMarketplacePackage = async (
     sourceId: plugin.sourceId,
   });
   const download = async (url: string) => {
-    const response = await fetchWithTimeout(
+    return getPluginResources().downloadPackage(
       url,
-      {
-        headers: {
-          Accept: 'application/zip,application/octet-stream,*/*',
-          'User-Agent': 'EchoMusic-Plugin-Marketplace',
-        },
-      },
-      PLUGIN_MARKETPLACE_DOWNLOAD_TIMEOUT_MS,
-      '插件安装包下载超时，请检查网络或 GitHub 加速地址',
+      plugin.id,
+      join(directory, `${plugin.id}.zip`),
+      MAX_PLUGIN_PACKAGE_SIZE_BYTES,
+      plugin.checksum,
     );
-    if (!response.ok) throw new Error(`插件下载失败 (${response.status})`);
-    return Buffer.from(await response.arrayBuffer());
   };
-  const buffer = await runGithubAcceleratorFallback({
+  const zipPath = await runGithubAcceleratorFallback({
     acceleratorEnabled: acceleratedUrl !== plugin.downloadUrl,
     accelerated: () => download(acceleratedUrl),
     github: () => download(plugin.downloadUrl),
@@ -2014,26 +2035,8 @@ const downloadMarketplacePackage = async (
   log.info('[PluginMarketplace] package download finished', {
     pluginId: plugin.id,
     sourceId: plugin.sourceId,
-    bytes: buffer.byteLength,
+    bytes: (await fs.stat(zipPath)).size,
   });
-  if (buffer.byteLength > MAX_PLUGIN_PACKAGE_SIZE_BYTES) {
-    throw new Error('插件安装包超过 80 MB');
-  }
-
-  const zipPath = join(directory, `${plugin.id}.zip`);
-  await fs.writeFile(zipPath, buffer);
-
-  if (plugin.checksum) {
-    const expected = plugin.checksum
-      .replace(/^sha256:/i, '')
-      .trim()
-      .toLowerCase();
-    if (/^[a-f0-9]{64}$/.test(expected)) {
-      const actual = createHash('sha256').update(buffer).digest('hex');
-      if (actual !== expected) throw new Error('插件安装包校验失败');
-    }
-  }
-
   return zipPath;
 };
 
@@ -2110,6 +2113,7 @@ export const installPluginFromMarketplace = async (
           id: plugin.sourceId,
           name: plugin.sourceName,
           url: plugin.sourceUrl,
+          origin: plugin.repo,
         },
         tags: plugin.tags,
         expectedPluginId: plugin.id,
@@ -2287,7 +2291,10 @@ export const {
   deletePluginFile,
 } = pluginFileApi;
 
-export const uninstallPlugin = async (pluginId: string): Promise<PluginUninstallResult> => {
+export const uninstallPlugin = async (
+  pluginId: string,
+  options?: { removeData?: boolean },
+): Promise<PluginUninstallResult> => {
   const plugin = findPlugin(pluginId);
   if (!plugin) return { ok: false, error: '插件不存在' };
 
@@ -2298,33 +2305,36 @@ export const uninstallPlugin = async (pluginId: string): Promise<PluginUninstall
   }
 
   try {
-    return await withPluginMetadataMutation(plugin.id, async () => {
-      const nextState = getEnabledState();
-      delete nextState[plugin.id];
-      setEnabledState(nextState);
-      clearPluginStorage(plugin.id);
-      removePluginInstalledAt(plugin.id);
-      getKvStorage().delete(getPluginInstallSourceKey(plugin.id));
-      getKvStorage().delete(getPluginTagsKey(plugin.id));
-      clearPluginProcessConsents(plugin.id);
+    return await withInstallLock(plugin.id, () =>
+      withPluginMetadataMutation(plugin.id, async () => {
+        const nextState = getEnabledState();
+        delete nextState[plugin.id];
+        setEnabledState(nextState);
+        clearPluginStorage(plugin.id);
+        removePluginInstalledAt(plugin.id);
+        getKvStorage().delete(getPluginInstallSourceKey(plugin.id));
+        getKvStorage().delete(getPluginTagsKey(plugin.id));
+        clearPluginProcessConsents(plugin.id);
+        await peekPluginResources()?.uninstall(plugin.id, options?.removeData === true);
 
-      pluginTcpManager.closeAll({ pluginId: plugin.id });
+        pluginTcpManager.closeAll({ pluginId: plugin.id });
 
-      await closePluginWebServer(plugin.id);
-      deletePluginSqliteDatabases(plugin.id);
+        await closePluginWebServer(plugin.id);
+        deletePluginSqliteDatabases(plugin.id);
 
-      // 等待进程完全终止
-      await terminatePluginProcesses(plugin.id);
+        // 等待进程完全终止
+        await terminatePluginProcesses(plugin.id);
 
-      // Windows下额外等待一小段时间，确保文件句柄被释放
-      if (process.platform === 'win32') {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
+        // Windows下额外等待一小段时间，确保文件句柄被释放
+        if (process.platform === 'win32') {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
 
-      await fs.rm(directory, { recursive: true, force: true });
-      clearPluginFailureRecord(plugin.id);
-      return { ok: true as const, pluginId: plugin.id };
-    });
+        await fs.rm(directory, { recursive: true, force: true });
+        clearPluginFailureRecord(plugin.id);
+        return { ok: true as const, pluginId: plugin.id };
+      }),
+    );
   } catch (error) {
     return {
       ok: false,

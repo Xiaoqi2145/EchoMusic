@@ -20,7 +20,6 @@ export interface SongDerivedState {
 }
 
 const QUALITY_LABEL_MAP: Record<string, string> = {
-  viper_tape: '母带',
   high: 'Hi-Res',
   flac: 'SQ',
   '320': 'HQ',
@@ -34,11 +33,17 @@ const EFFECT_QUALITIES = new Set([
   'ancient',
   'surnay',
   'dj',
-  'viper_atmos',
-  'viper_clear',
 ]);
 
-const AUDIO_QUALITY_ORDER: AudioQualityValue[] = ['128', '320', 'flac', 'high', 'viper_tape'];
+const AUDIO_QUALITY_ORDER: AudioQualityValue[] = [
+  '128',
+  '320',
+  'flac',
+  'high',
+  'viper_clear',
+  'viper_tape',
+  'viper_atmos',
+];
 
 export const isVipSong = (song: Song): boolean => song.privilege === 10 && song.payType === 3;
 
@@ -105,35 +110,34 @@ export const getSongUnavailableMessage = (song: Song): string | null => {
   return '暂不可播放';
 };
 
-export const getSongQualityTag = (
-  song: Pick<Song, 'relateGoods' | 'qualityMap'>,
-  viperTapeEnabled = true,
-): string => {
+export const getSongQualityTag = (song: Pick<Song, 'relateGoods' | 'qualityMap'>): string => {
   const goods = song.relateGoods ?? [];
   // 新版云歌单用位图返回音质能力，没有各音质的 hash；保留给标签展示使用。
-  // 320/flac/high 分别为 bit 4/5/6，viper_tape 为 bit 24。
+  // 320/flac/high 分别为 bit 4/5/6；蝰蛇音质不展示为歌曲徽标。
   const qualityMap = goods.length ? 0 : (song.qualityMap ?? 0);
   const hasQuality = (quality: string, level: number) =>
-    goods.some((item: SongRelateGood) => item.quality === quality || item.level === level) ||
-    Boolean(qualityMap & (1 << (quality === 'viper_tape' ? 24 : level)));
+    goods.some(
+      (item: SongRelateGood) =>
+        !isViperAudioQuality(
+          String(item.quality ?? '')
+            .trim()
+            .toLowerCase(),
+        ) &&
+        (item.quality === quality || item.level === level),
+    ) || Boolean(qualityMap & (1 << level));
 
-  if (viperTapeEnabled && hasQuality('viper_tape', 101)) return '母带';
   if (hasQuality('high', 6)) return 'Hi-Res';
   if (hasQuality('flac', 5)) return 'SQ';
   if (hasQuality('320', 4)) return 'HQ';
   return '';
 };
 
-export const getSongQualityTags = (
-  relateGoods: SongRelateGood[] | undefined,
-  viperTapeEnabled = true,
-): string[] => {
+export const getSongQualityTags = (relateGoods: SongRelateGood[] | undefined): string[] => {
   if (!relateGoods?.length) return [];
   const seen = new Set<string>();
   const tags: string[] = [];
   for (const item of relateGoods) {
     const quality = item.quality ?? '';
-    if (!viperTapeEnabled && quality === 'viper_tape') continue;
     const normalized = QUALITY_LABEL_MAP[quality] ?? '';
     if (!normalized || EFFECT_QUALITIES.has(quality) || seen.has(normalized)) continue;
     seen.add(normalized);
@@ -159,12 +163,13 @@ export const doesRelateGoodMatchQuality = (
   item: SongRelateGood,
   quality: AudioQualityValue,
 ): boolean => {
-  if (quality === '128') return true;
-
   const normalizedQuality = String(item.quality ?? '')
     .trim()
     .toLowerCase();
   const level = item.level;
+
+  if (quality === '128') return normalizedQuality === '128' || level === 1 || level === 2;
+  if (quality === 'viper_clear' || quality === 'viper_atmos') return normalizedQuality === quality;
 
   if (quality === '320') {
     return normalizedQuality === '320' || normalizedQuality === 'hq' || level === 4;
@@ -196,63 +201,64 @@ export const hasSongQuality = (
   return goods.some((item: SongRelateGood) => doesRelateGoodMatchQuality(item, quality));
 };
 
+export const isViperAudioQuality = (
+  quality: string,
+): quality is 'viper_tape' | 'viper_clear' | 'viper_atmos' =>
+  quality === 'viper_tape' || quality === 'viper_clear' || quality === 'viper_atmos';
+
 export const getAvailableSongQualities = (
   song: Pick<Song, 'relateGoods'>,
-  viperTapeEnabled = true,
+  viperQualityEnabled = true,
 ): AudioQualityValue[] => {
-  const result: AudioQualityValue[] = ['128'];
-  if (hasSongQuality(song, '320')) result.push('320');
-  if (hasSongQuality(song, 'flac')) result.push('flac');
-  if (hasSongQuality(song, 'high')) result.push('high');
-  if (viperTapeEnabled && hasSongQuality(song, 'viper_tape')) result.push('viper_tape');
-  return result;
+  return AUDIO_QUALITY_ORDER.filter(
+    (quality) =>
+      (viperQualityEnabled || !isViperAudioQuality(quality)) && hasSongQuality(song, quality),
+  );
 };
 
 export const clampPreferredAudioQuality = (
   preferred: AudioQualityValue,
-  viperTapeEnabled = true,
+  viperQualityEnabled = true,
 ): AudioQualityValue => {
-  if (!viperTapeEnabled && preferred === 'viper_tape') return 'high';
+  if (!viperQualityEnabled && isViperAudioQuality(preferred)) return 'high';
   return AUDIO_QUALITY_ORDER.includes(preferred) ? preferred : '128';
 };
 
 export const getSongQualityCandidates = (
   preferred: AudioQualityValue,
   compatibilityMode = true,
-  viperTapeEnabled = true,
+  viperQualityEnabled = true,
 ): AudioQualityValue[] => {
-  const normalized = clampPreferredAudioQuality(preferred, viperTapeEnabled);
+  const normalized = clampPreferredAudioQuality(preferred, viperQualityEnabled);
   const index = AUDIO_QUALITY_ORDER.indexOf(normalized);
   if (!compatibilityMode) return [normalized];
-  return AUDIO_QUALITY_ORDER.slice(0, index + 1)
-    .reverse()
-    .filter((quality) => viperTapeEnabled || quality !== 'viper_tape');
+  return AUDIO_QUALITY_ORDER.slice(0, index + 1).reverse();
 };
 
 export const resolveEffectiveSongQuality = (
   song: Pick<Song, 'relateGoods'>,
   preferred: AudioQualityValue,
   compatibilityMode = true,
-  viperTapeEnabled = true,
+  viperQualityEnabled = true,
 ): AudioQualityValue => {
   const goods = song.relateGoods ?? [];
-  const clampedPreferred = clampPreferredAudioQuality(preferred, viperTapeEnabled);
+  const clampedPreferred = clampPreferredAudioQuality(preferred, viperQualityEnabled);
   if (goods.length === 0) return clampedPreferred;
 
   const candidates = getSongQualityCandidates(
     clampedPreferred,
     compatibilityMode,
-    viperTapeEnabled,
+    viperQualityEnabled,
   );
   for (const quality of candidates) {
     if (hasSongQuality(song, quality)) return quality;
   }
 
-  const available = getAvailableSongQualities(song, viperTapeEnabled);
+  const available = getAvailableSongQualities(song, viperQualityEnabled);
   return available[available.length - 1] ?? '128';
 };
 
-export const getSongDerivedState = (song: Song, viperTapeEnabled = true): SongDerivedState => {
+export const getSongDerivedState = (song: Song): SongDerivedState => {
   const isVip = isVipSong(song);
   const isPaid = isPaidSong(song);
   const isNoCopyright = isNoCopyrightSong(song);
@@ -260,7 +266,7 @@ export const getSongDerivedState = (song: Song, viperTapeEnabled = true): SongDe
   const canPlay = canPlaySong(song);
   const isPlayable = isPlayableSong(song);
   const unavailableMessage = getSongUnavailableMessage(song);
-  const qualityTag = getSongQualityTag(song, viperTapeEnabled);
+  const qualityTag = getSongQualityTag(song);
   const privilegeTags = getSongPrivilegeTags(song);
 
   return {
@@ -318,4 +324,50 @@ export const splitValidSongs = (songs: Song[]): { songs: Song[]; filteredCount: 
     songs: validSongs,
     filteredCount,
   };
+};
+
+/**
+ * 歌曲显示名。
+ *
+ * `name` 是 mapper 经 `processSongTitle` 剥离歌手前缀后的显示名，`title` 是接口
+ * 原始名（云盘/歌单里常为「歌手 - 歌名.mp3」）。凡是面向用户的标题都必须优先取
+ * `name`；`name` 缺失回落到 `title` 时还要再剥一次歌手前缀，否则标题会带上
+ * 与 `artist` 字段重复的歌手信息。
+ */
+const songArtistNames = (song: Pick<Song, 'artist' | 'artists' | 'singers'>): string[] => {
+  const names = [String(song.artist ?? '').trim()];
+  for (const artist of song.artists ?? song.singers ?? []) {
+    names.push(String(artist?.name ?? '').trim());
+  }
+  return names.filter(Boolean);
+};
+
+const stripArtistPrefix = (title: string, names: string[]): string => {
+  for (const name of names) {
+    const prefix = `${name} - `;
+    if (prefix.length > 3 && title.startsWith(prefix)) return title.slice(prefix.length).trim();
+  }
+  return title;
+};
+
+export const getSongDisplayTitle = (
+  song: Pick<Song, 'name' | 'title' | 'artist' | 'artists' | 'singers'>,
+): string => {
+  const name = String(song.name ?? '').trim();
+  if (name) return name;
+  return stripArtistPrefix(String(song.title ?? '').trim(), songArtistNames(song));
+};
+
+/**
+ * 「歌名 - 歌手」形式的歌曲信息文本，供复制到剪贴板使用。
+ *
+ * 原始名可能已带「歌手 - 」前缀（接口把 `songname` 直接填成 `歌手 - 歌名`），
+ * 直接与 `artist` 拼接会得到「歌手 - 歌名 - 歌手」，所以标题一律走
+ * {@link getSongDisplayTitle} 剥离。
+ */
+export const formatSongInfoText = (song: Song): string => {
+  const artist = String(song.artist ?? '').trim();
+  const title = getSongDisplayTitle(song);
+  if (!title) return artist;
+  return artist ? `${title} - ${artist}` : title;
 };

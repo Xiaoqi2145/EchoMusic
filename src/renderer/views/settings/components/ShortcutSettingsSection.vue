@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import Tooltip from '@/components/ui/Tooltip.vue';
-
+import { vTooltip } from '@/components/ui/tooltip';
 import { useSettingStore } from '@/stores/setting';
 import Button from '@/components/ui/Button.vue';
 import Switch from '@/components/ui/Switch.vue';
@@ -59,7 +58,7 @@ const handleResetBoth = (command: ShortcutCommand) => {
           <p class="text-sm text-text-secondary">{{ item.desc }}</p>
         </div>
         <div class="shortcut-cell shortcut-cell-offset">
-          <div class="shortcut-input-wrap">
+          <div v-if="!item.globalOnly" class="shortcut-input-wrap">
             <input
               class="shortcut-input"
               :class="{ recording: isRecording(item.command, 'local') }"
@@ -107,24 +106,19 @@ const handleResetBoth = (command: ShortcutCommand) => {
           </div>
         </div>
         <div class="shortcut-cell-reset">
-          <Tooltip
+          <button
+            v-tooltip="'恢复默认'"
             v-if="
               isShortcutModified(item.command, 'local') ||
               isShortcutModified(item.command, 'global')
             "
-            content="恢复默认"
+            class="settings-action echo-button-sized echo-button-standard"
+            type="button"
+            aria-label="恢复默认"
+            @click="handleResetBoth(item.command)"
           >
-            <template #trigger>
-              <button
-                class="settings-action"
-                type="button"
-                aria-label="恢复默认"
-                @click="handleResetBoth(item.command)"
-              >
-                重置
-              </button>
-            </template>
-          </Tooltip>
+            重置
+          </button>
         </div>
       </div>
     </div>
@@ -158,7 +152,7 @@ const handleResetBoth = (command: ShortcutCommand) => {
         <h3 class="font-semibold">恢复默认</h3>
         <p class="text-sm text-text-secondary">恢复所有快捷键为默认</p>
       </div>
-      <Button variant="unstyled" size="none" class="settings-action" @click="resetAllShortcuts">
+      <Button variant="unstyled" size="default" class="settings-action" @click="resetAllShortcuts">
         恢复默认
       </Button>
     </div>

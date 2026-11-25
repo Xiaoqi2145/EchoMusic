@@ -1,28 +1,19 @@
 <script setup lang="ts">
+import { vTooltip } from '@/components/ui/tooltip';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import Sortable from 'sortablejs';
 import { Icon } from '@iconify/vue';
-import {
-  iconSparkles,
-  iconCompass,
-  iconVinyl,
-  iconRadio,
-  iconCalendar,
-  iconShoppingBag,
-  iconHeadphones,
-  iconPlus,
-  iconMinus,
-  iconX,
-  iconLock,
-  iconArrowsSort,
-} from '@/icons';
+import { iconPlus, iconMinus, iconX } from '@/icons';
 import PluginIcon from '@/plugins/PluginIcon.vue';
-import { pluginShortcuts, pluginPages, type PluginIcon as IconValue } from '@/plugins/registry';
+import {
+  getSidebarFunctionEntries,
+  resolveSidebarShortcutEntries,
+  type SidebarShortcutEntry,
+} from './sidebarShortcutEntries';
 import Dialog from '@/components/ui/Dialog.vue';
 import Avatar from '@/components/ui/Avatar.vue';
 import Cover from '@/components/ui/Cover.vue';
-import Tooltip from '@/components/ui/Tooltip.vue';
 import { useSettingStore } from '@/stores/setting';
 import { useToastStore } from '@/stores/toast';
 import { useHistoryStore } from '@/stores/historyStore';
@@ -41,12 +32,7 @@ import {
   selectedShortcutResources,
   type SidebarShortcutResource,
 } from './sidebarShortcutResources';
-import {
-  DEFAULT_SHORTCUT_KEYS,
-  REQUIRED_SHORTCUT_KEYS,
-  normalizeShortcutKeys,
-  reorderShortcutKeys,
-} from './sidebarLayout';
+import { DEFAULT_SHORTCUT_KEYS, normalizeShortcutKeys, reorderShortcutKeys } from './sidebarLayout';
 const props = defineProps<{ collapsed?: boolean }>();
 const SHORTCUT_ICON_SIZE = 20;
 const settings = useSettingStore(),
@@ -74,54 +60,8 @@ function positionPicker() {
     width: `${Math.max(0, Math.min(520, window.innerWidth - left - 12))}px`,
   };
 }
-interface Entry {
-  key: string;
-  title: string;
-  icon?: IconValue;
-  path?: string;
-  onClick?: () => void | Promise<void>;
-  source?: string;
-  disabled?: boolean;
-  resource?: SidebarShortcutResource;
-}
-const builtin: Entry[] = [
-  { key: 'home', title: '为您推荐', icon: iconSparkles, path: '/main/home' },
-  { key: 'explore', title: '探索发现', icon: iconCompass, path: '/main/explore' },
-  { key: 'discover-flow', title: '刷歌', icon: iconVinyl, path: '/main/discover-flow' },
-  { key: 'personal-fm', title: '私人 FM', icon: iconRadio, path: '/main/personal-fm' },
-  { key: 'recommend', title: '每日推荐', icon: iconCalendar, path: '/main/recommend' },
-  { key: 'ranking', title: '排行榜', icon: iconArrowsSort, path: '/main/ranking' },
-  { key: 'purchased', title: '已购音乐', icon: iconShoppingBag, path: '/main/purchased' },
-  { key: 'listen-together', title: '一起听', icon: iconHeadphones, path: '/main/listen-together' },
-];
-const flag = (value: boolean | (() => boolean) | undefined, fallback: boolean) => {
-  try {
-    return typeof value === 'function' ? value() : (value ?? fallback);
-  } catch {
-    return fallback;
-  }
-};
-const functions = computed<Entry[]>(() => [
-  ...builtin,
-  ...pluginShortcuts.value
-    .filter(
-      (e) =>
-        flag(e.visible, true) &&
-        (!e.pageId ||
-          pluginPages.value.some((page) => page.pluginId === e.pluginId && page.id === e.pageId)),
-    )
-    .map((e) => ({
-      key: e.key,
-      title: e.title,
-      icon: e.icon,
-      source: e.pluginId,
-      path: e.pageId
-        ? `/main/plugin/${encodeURIComponent(e.pluginId)}/${encodeURIComponent(e.pageId)}`
-        : undefined,
-      onClick: e.onClick,
-      disabled: flag(e.disabled, false),
-    })),
-]);
+type Entry = SidebarShortcutEntry;
+const functions = computed(getSidebarFunctionEntries);
 const artistPortraits = ref<Record<string, string>>({});
 const portraitRequests = new Set<string>();
 const resourceEntry = (snapshot: SidebarShortcutResource): Entry => {
@@ -150,12 +90,8 @@ const catalogue = computed(() => [
   ...playlistCandidates.value,
 ]);
 const keys = computed(() => normalizeShortcutKeys(settings.sidebarLayout.shortcutKeys));
-const visible = computed(() =>
-  keys.value.flatMap((key) => {
-    const entry = catalogue.value.find((e) => e.key === key);
-    return entry ? [entry] : [];
-  }),
-);
+const visible = computed(() => resolveSidebarShortcutEntries(keys.value, catalogue.value));
+const canRemove = (entry: Entry) => visible.value.length > 1 && keys.value.includes(entry.key);
 const busy = ref<string | null>(null);
 let sortable: Sortable | null = null,
   skipClick = false;
@@ -201,8 +137,8 @@ const save = (value: string[], added?: SidebarShortcutResource) => {
     ),
   };
 };
-const remove = (entry: Entry, focusAfter = true) => {
-  if (REQUIRED_SHORTCUT_KEYS.includes(entry.key)) return;
+const remove = (entry: Entry, focusAfter = false) => {
+  if (!canRemove(entry)) return;
   const index = visible.value.findIndex((item) => item.key === entry.key);
   save(keys.value.filter((key) => key !== entry.key));
   if (!focusAfter) return;
@@ -210,15 +146,13 @@ const remove = (entry: Entry, focusAfter = true) => {
     if (disposed) return;
     const cards = container.value?.querySelectorAll<HTMLButtonElement>('.shortcut-activate');
     const target = cards?.[Math.min(index, cards.length - 1)];
-    (target ?? container.value?.querySelector<HTMLButtonElement>('.shortcut-add'))?.focus();
+    (target ?? container.value?.querySelector<HTMLButtonElement>('.shortcut-add'))?.focus({
+      preventScroll: true,
+    });
   });
 };
 const toggle = (entry: Entry) => {
-  if (
-    REQUIRED_SHORTCUT_KEYS.includes(entry.key) ||
-    (entry.disabled && !keys.value.includes(entry.key))
-  )
-    return;
+  if (entry.disabled && !keys.value.includes(entry.key)) return;
   if (keys.value.includes(entry.key)) remove(entry, false);
   else save([...keys.value, entry.key], entry.resource);
 };
@@ -321,72 +255,66 @@ onBeforeUnmount(() => {
 <template>
   <div class="sidebar-shortcuts" :class="{ 'is-collapsed': collapsed }">
     <div ref="container" class="shortcut-grid" aria-label="常用功能">
-      <Tooltip
-        v-for="entry in visible"
+      <div
+        v-tooltip="{
+          content: collapsed && index === 0 ? `${entry.title}（首页）` : entry.title,
+          side: 'right',
+        }"
+        v-for="(entry, index) in visible"
         :key="entry.key"
-        :content="entry.title"
-        side="right"
-        :disabled="!collapsed"
+        class="shortcut-card"
+        :data-shortcut-key="entry.key"
       >
-        <template #trigger
-          ><div class="shortcut-card" :data-shortcut-key="entry.key">
-            <button
-              type="button"
-              class="shortcut-activate"
-              :aria-label="entry.title"
-              :aria-current="route.path === entry.path ? 'page' : undefined"
-              :disabled="entry.disabled || busy === entry.key"
-              @click="activate(entry)"
-              @keydown.alt.left.prevent="move(entry.key, -1)"
-              @keydown.alt.up.prevent="move(entry.key, -1)"
-              @keydown.alt.right.prevent="move(entry.key, 1)"
-              @keydown.alt.down.prevent="move(entry.key, 1)"
-            >
-              <Avatar
-                v-if="entry.resource?.kind === 'artist'"
-                :src="entry.resource.image"
-                :alt="entry.title"
-                :size="SHORTCUT_ICON_SIZE"
-                :show-skeleton="false"
-                error-class="!opacity-50"
-                class="shortcut-icon rounded-full"
-              />
-              <Cover
-                v-else-if="entry.resource"
-                :url="entry.resource.image"
-                :alt="entry.title"
-                :width="SHORTCUT_ICON_SIZE"
-                :height="SHORTCUT_ICON_SIZE"
-                :border-radius="5"
-                class="shortcut-icon"
-              />
-              <PluginIcon
-                v-else
-                :icon="entry.icon"
-                :width="SHORTCUT_ICON_SIZE"
-                :height="SHORTCUT_ICON_SIZE"
-                class="shortcut-icon"
-              /><span class="shortcut-label">{{ entry.title }}</span>
-            </button>
-            <Tooltip
-              v-if="!collapsed && !REQUIRED_SHORTCUT_KEYS.includes(entry.key)"
-              :content="`移除${entry.title}`"
-              side="right"
-            >
-              <template #trigger>
-                <button
-                  type="button"
-                  class="action-icon shortcut-remove"
-                  :aria-label="`移除${entry.title}卡片`"
-                  @pointerdown.stop
-                  @click.stop="remove(entry)"
-                >
-                  <Icon :icon="iconX" :width="13" :height="13" />
-                </button>
-              </template>
-            </Tooltip></div
-        ></template>
-      </Tooltip>
+        <button
+          type="button"
+          class="shortcut-activate"
+          :aria-label="index === 0 ? `${entry.title}（首页）` : entry.title"
+          :aria-current="route.path === entry.path ? 'page' : undefined"
+          :disabled="entry.disabled || busy === entry.key"
+          @click="activate(entry)"
+          @keydown.alt.left.prevent="move(entry.key, -1)"
+          @keydown.alt.up.prevent="move(entry.key, -1)"
+          @keydown.alt.right.prevent="move(entry.key, 1)"
+          @keydown.alt.down.prevent="move(entry.key, 1)"
+        >
+          <Avatar
+            v-if="entry.resource?.kind === 'artist'"
+            :src="entry.resource.image"
+            :alt="entry.title"
+            :size="SHORTCUT_ICON_SIZE"
+            :show-skeleton="false"
+            error-class="!opacity-50"
+            class="shortcut-icon rounded-full"
+          />
+          <Cover
+            v-else-if="entry.resource"
+            :url="entry.resource.image"
+            :alt="entry.title"
+            :width="SHORTCUT_ICON_SIZE"
+            :height="SHORTCUT_ICON_SIZE"
+            :border-radius="5"
+            class="shortcut-icon"
+          />
+          <PluginIcon
+            v-else
+            :icon="entry.icon"
+            :width="SHORTCUT_ICON_SIZE"
+            :height="SHORTCUT_ICON_SIZE"
+            class="shortcut-icon"
+          /><span class="shortcut-label" data-tooltip-label>{{ entry.title }}</span>
+        </button>
+        <button
+          v-tooltip="{ content: `移除${entry.title}`, side: 'right' }"
+          v-if="!collapsed && canRemove(entry)"
+          type="button"
+          class="action-icon shortcut-remove echo-button-sized echo-button-icon"
+          :aria-label="`移除${entry.title}卡片`"
+          @pointerdown.stop
+          @click.stop="remove(entry, $event.detail === 0)"
+        >
+          <Icon :icon="iconX" :width="13" :height="13" />
+        </button>
+      </div>
       <button
         type="button"
         class="shortcut-add"
@@ -412,7 +340,7 @@ onBeforeUnmount(() => {
           <h3>常用功能</h3>
           <button
             type="button"
-            class="shortcut-reset soft-secondary-action app-focus-ring-soft"
+            class="shortcut-reset soft-secondary-action app-focus-ring-soft echo-button-sized echo-button-standard"
             @click="save([...DEFAULT_SHORTCUT_KEYS])"
           >
             恢复默认
@@ -424,10 +352,10 @@ onBeforeUnmount(() => {
             :key="entry.key"
             type="button"
             :disabled="
-              REQUIRED_SHORTCUT_KEYS.includes(entry.key) ||
+              (keys.includes(entry.key) && !canRemove(entry)) ||
               (entry.disabled && !keys.includes(entry.key))
             "
-            :aria-label="`${REQUIRED_SHORTCUT_KEYS.includes(entry.key) ? '必留' : keys.includes(entry.key) ? '移除' : '添加'}${entry.title}`"
+            :aria-label="`${keys.includes(entry.key) && !canRemove(entry) ? '至少保留一张卡片：' : keys.includes(entry.key) ? '移除' : '添加'}${entry.title}`"
             :aria-pressed="keys.includes(entry.key)"
             @click="toggle(entry)"
           >
@@ -436,13 +364,7 @@ onBeforeUnmount(() => {
               >{{ entry.title }}<small v-if="entry.source">{{ entry.source }}</small></span
             >
             <Icon
-              :icon="
-                REQUIRED_SHORTCUT_KEYS.includes(entry.key)
-                  ? iconLock
-                  : keys.includes(entry.key)
-                    ? iconMinus
-                    : iconPlus
-              "
+              :icon="keys.includes(entry.key) ? iconMinus : iconPlus"
               :width="18"
               :height="18"
             />
@@ -455,6 +377,7 @@ onBeforeUnmount(() => {
               v-for="entry in artistCandidates"
               :key="entry.key"
               type="button"
+              :disabled="keys.includes(entry.key) && !canRemove(entry)"
               :aria-label="`${keys.includes(entry.key) ? '移除' : '添加'}艺人${entry.title}`"
               :aria-pressed="keys.includes(entry.key)"
               @click="toggle(entry)"
@@ -493,6 +416,7 @@ onBeforeUnmount(() => {
               v-for="entry in playlistCandidates"
               :key="entry.key"
               type="button"
+              :disabled="keys.includes(entry.key) && !canRemove(entry)"
               :aria-label="`${keys.includes(entry.key) ? '移除' : '添加'}歌单${entry.title}`"
               :aria-pressed="keys.includes(entry.key)"
               @click="toggle(entry)"
@@ -543,12 +467,14 @@ onBeforeUnmount(() => {
   border: 0;
 }
 .shortcut-card {
+  --shortcut-dismiss-size: 24px;
   position: relative;
   overflow: hidden;
   padding: 0;
   cursor: grab;
+  transition: background-color var(--motion-duration-normal) var(--motion-ease-standard);
 }
-.shortcut-card:is(:hover, :focus-within) {
+.shortcut-card:is(:hover, :has(:focus-visible)) {
   background: var(--control-hover-bg);
 }
 .shortcut-card:active {
@@ -561,7 +487,7 @@ onBeforeUnmount(() => {
   height: 100%;
   min-width: 0;
   min-height: 0;
-  padding: 8px;
+  padding: 4px 8px;
   border: 0;
   border-radius: inherit;
   background: transparent;
@@ -571,15 +497,17 @@ onBeforeUnmount(() => {
 .shortcut-activate > * {
   grid-area: 1/1;
 }
+.shortcut-icon {
+  opacity: 1;
+  transition: opacity var(--motion-duration-normal) var(--motion-ease-standard);
+}
 .shortcut-remove {
+  --button-height: var(--shortcut-dismiss-size);
   position: absolute;
   top: 3px;
   right: 3px;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
   border: 0;
   border-radius: var(--radius-control);
   background: transparent;
@@ -587,8 +515,12 @@ onBeforeUnmount(() => {
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
+  transition:
+    opacity var(--motion-duration-fast) var(--motion-ease-standard),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    color var(--motion-duration-fast) var(--motion-ease-standard);
 }
-.shortcut-card:is(:hover, :focus-within) .shortcut-remove {
+.shortcut-card:is(:hover, :has(:focus-visible)) .shortcut-remove {
   opacity: 1;
   pointer-events: auto;
 }
@@ -597,6 +529,11 @@ onBeforeUnmount(() => {
   color: var(--text-main);
 }
 .shortcut-label {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   opacity: 0;
   font-size: 13px;
   font-weight: 500;
@@ -604,11 +541,16 @@ onBeforeUnmount(() => {
   line-height: 1.35;
   text-align: center;
   overflow-wrap: anywhere;
+  transition: opacity var(--motion-duration-normal) var(--motion-ease-standard);
 }
-.shortcut-card:is(:hover, :focus-within) .shortcut-label {
+.shortcut-card:has(.shortcut-remove) .shortcut-label {
+  width: calc(100% - var(--shortcut-dismiss-size));
+  justify-self: start;
+}
+.shortcut-card:is(:hover, :has(:focus-visible)) .shortcut-label {
   opacity: 1;
 }
-.shortcut-card:is(:hover, :focus-within) .shortcut-icon {
+.shortcut-card:is(:hover, :has(:focus-visible)) .shortcut-icon {
   opacity: 0;
 }
 .shortcut-card:has(.shortcut-activate[aria-current='page']) {
@@ -647,12 +589,20 @@ onBeforeUnmount(() => {
 .is-collapsed .shortcut-label {
   display: none;
 }
-.is-collapsed .shortcut-card:is(:hover, :focus-within) .shortcut-icon {
+.is-collapsed .shortcut-card:is(:hover, :has(:focus-visible)) .shortcut-icon {
   opacity: 1;
 }
 .shortcut-activate:disabled {
   cursor: default;
   opacity: 0.5;
+}
+@media (prefers-reduced-motion: reduce) {
+  .shortcut-card,
+  .shortcut-icon,
+  .shortcut-label,
+  .shortcut-remove {
+    transition: none;
+  }
 }
 @media (hover: none) {
   .shortcut-remove {
@@ -679,8 +629,6 @@ onBeforeUnmount(() => {
   padding: 24px 0 24px 24px;
 }
 .shortcut-reset {
-  min-height: 28px;
-  padding: 4px 8px;
   border-radius: var(--radius-control);
   font-size: 12px;
 }

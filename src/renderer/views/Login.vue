@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import Tooltip from '@/components/ui/Tooltip.vue';
+import { vTooltip } from '@/components/ui/tooltip';
+import { watchUserSession } from '@/utils/watchUserSession';
 
 defineOptions({ name: 'login-page' });
 import { ref, onMounted, onUnmounted, reactive, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useSettingStore } from '@/stores/setting';
 import { useUserStore } from '@/stores/user';
+import { captureUserSession } from '@/utils/userSession';
 import {
   getLoginQrKey,
   createLoginQr,
@@ -73,14 +75,22 @@ const loginMethods = [
 }>;
 
 let qrSessionVersion = 0;
-let isLoginDone = userStore.isLoggedIn;
+let isLoginDone = false;
+let isLoginActive = true;
+const ownsLoginSession = captureUserSession(userStore);
 
 const invalidateQrSession = () => ++qrSessionVersion;
 const isQrSessionActive = (version: number, method: LoginMethod) =>
-  !isLoginDone && version === qrSessionVersion && activeMethod.value === method;
+  isLoginActive &&
+  !isLoginDone &&
+  ownsLoginSession() &&
+  version === qrSessionVersion &&
+  activeMethod.value === method;
 const waitForNextPoll = () => new Promise<void>((resolve) => window.setTimeout(resolve, 3000));
 
 const closeLoginPage = async () => {
+  isLoginActive = false;
+  invalidateQrSession();
   if (kugouVerificationState.status === 'awaiting-login') {
     cancelKugouVerification();
   }
@@ -109,9 +119,10 @@ const isLoadingQr = ref(false);
 const qrError = ref('');
 
 const completeLogin = (data: Record<string, unknown>) => {
+  if (!isLoginActive || isLoginDone || !ownsLoginSession()) return;
+  userStore.login(data);
   isLoginDone = true;
   invalidateQrSession();
-  userStore.handleLoginSuccess(data);
   completeKugouLoginVerification();
 
   if (settingStore.autoReceiveVip && settingStore.vipClaimEnabled) {
@@ -635,19 +646,16 @@ const activateLoginMethod = (method: LoginMethod) => {
 };
 
 watch(activeMethod, activateLoginMethod);
-watch(
-  () => userStore.isLoggedIn,
-  (loggedIn) => {
-    isLoginDone = loggedIn;
-    if (loggedIn) invalidateQrSession();
-  },
-);
+watchUserSession(userStore, () => {
+  isLoginDone = true;
+  invalidateQrSession();
+});
 
 onMounted(() => {
-  isLoginDone = userStore.isLoggedIn;
-  if (!isLoginDone) activateLoginMethod(activeMethod.value);
+  activateLoginMethod(activeMethod.value);
 });
 onUnmounted(() => {
+  isLoginActive = false;
   invalidateQrSession();
   if (smsTimer) clearInterval(smsTimer);
 });
@@ -671,6 +679,7 @@ onUnmounted(() => {
       <div class="absolute top-12 left-6 z-100">
         <Button
           @click="closeLoginPage"
+          aria-label="返回"
           variant="unstyled"
           size="none"
           class="action-icon no-drag h-10 w-10 min-w-0 p-0 flex items-center justify-center text-text-main bg-[var(--control-hover-bg)] hover:bg-[var(--control-hover-bg)]"
@@ -741,7 +750,7 @@ onUnmounted(() => {
                     <Button
                       @click="loadQrCode"
                       variant="secondary"
-                      size="xs"
+                      size="default"
                       class="text-[13px] font-black"
                       >重新加载</Button
                     >
@@ -769,7 +778,7 @@ onUnmounted(() => {
                     }}
                   </span>
                   <button
-                    class="action-icon absolute right-0 w-7 h-7 flex items-center justify-center text-[var(--icon-main)] hover:text-primary-text hover:bg-primary/10 transition-all active:scale-90"
+                    class="action-icon absolute right-0 flex items-center justify-center text-[var(--icon-main)] hover:text-primary-text hover:bg-primary/10 transition-all active:scale-90 echo-button-sized echo-button-icon"
                     :disabled="isLoadingQr"
                     @click="loadQrCode"
                   >
@@ -792,6 +801,7 @@ onUnmounted(() => {
                   @submit.prevent="handleSmsLogin"
                 >
                   <Input
+                    size="large"
                     v-model="smsData.mobile"
                     type="tel"
                     placeholder="手机号码"
@@ -800,13 +810,14 @@ onUnmounted(() => {
                   />
                   <div class="flex gap-3 mb-1">
                     <Input
+                      size="large"
                       v-model="smsData.code"
                       placeholder="验证码"
                       class="flex-1"
-                      inputClass="pr-10"
                       :aria-describedby="smsData.error ? 'sms-login-error' : undefined"
                     />
                     <Button
+                      size="large"
                       variant="secondary"
                       type="button"
                       class="shrink-0 whitespace-nowrap"
@@ -826,7 +837,7 @@ onUnmounted(() => {
                       {{ smsData.error }}
                     </p>
                   </div>
-                  <Button type="submit" class="w-full" :loading="smsData.isSending">
+                  <Button size="large" type="submit" class="w-full" :loading="smsData.isSending">
                     立即登录
                   </Button>
                 </form>
@@ -886,6 +897,7 @@ onUnmounted(() => {
                 </div>
                 <form class="flex flex-col" @submit.prevent="handleAccountLogin">
                   <Input
+                    size="large"
                     v-model="accountData.username"
                     type="text"
                     placeholder="用户名"
@@ -893,6 +905,7 @@ onUnmounted(() => {
                     :aria-describedby="accountData.error ? 'account-login-error' : undefined"
                   />
                   <Input
+                    size="large"
                     v-model="accountData.password"
                     type="password"
                     placeholder="密码"
@@ -909,7 +922,12 @@ onUnmounted(() => {
                       {{ accountData.error }}
                     </p>
                   </div>
-                  <Button class="w-full" type="submit" :loading="accountData.isSubmitting">
+                  <Button
+                    size="large"
+                    class="w-full"
+                    type="submit"
+                    :loading="accountData.isSubmitting"
+                  >
                     立即登录
                   </Button>
                 </form>
@@ -948,7 +966,7 @@ onUnmounted(() => {
                     <Button
                       @click="loadQqQr"
                       variant="secondary"
-                      size="xs"
+                      size="default"
                       class="text-[13px] font-black"
                       >重新加载</Button
                     >
@@ -969,18 +987,15 @@ onUnmounted(() => {
                   <span class="text-[11px] font-black text-text-secondary uppercase tracking-[3px]">
                     {{ qqQr.isLoading ? '正在生成二维码' : qqQr.message || '等待 QQ 扫码' }}
                   </span>
-                  <Tooltip content="刷新 QQ 二维码">
-                    <template #trigger>
-                      <button
-                        class="action-icon absolute right-0 w-7 h-7 flex items-center justify-center text-[var(--icon-main)] hover:text-[#12B7F5] hover:bg-[#12B7F5]/10 transition-all active:scale-90 disabled:opacity-40"
-                        :disabled="qqQr.isLoading"
-                        aria-label="刷新 QQ 二维码"
-                        @click="loadQqQr"
-                      >
-                        <Icon :icon="iconRefreshCw" width="14" height="14" />
-                      </button>
-                    </template>
-                  </Tooltip>
+                  <button
+                    v-tooltip="'刷新 QQ 二维码'"
+                    class="action-icon absolute right-0 flex items-center justify-center text-[var(--icon-main)] hover:text-[#12B7F5] hover:bg-[#12B7F5]/10 transition-all active:scale-90 disabled:opacity-40 echo-button-sized echo-button-icon"
+                    :disabled="qqQr.isLoading"
+                    aria-label="刷新 QQ 二维码"
+                    @click="loadQqQr"
+                  >
+                    <Icon :icon="iconRefreshCw" width="14" height="14" />
+                  </button>
                 </div>
               </TabsContent>
 
@@ -1017,7 +1032,7 @@ onUnmounted(() => {
                     <Button
                       @click="loadWxQr"
                       variant="secondary"
-                      size="xs"
+                      size="default"
                       class="text-[13px] font-black"
                       >重新加载</Button
                     >
@@ -1045,7 +1060,7 @@ onUnmounted(() => {
                     }}
                   </span>
                   <button
-                    class="action-icon absolute right-0 w-7 h-7 flex items-center justify-center text-[var(--icon-main)] hover:text-[#07C160] hover:bg-[#07C160]/10 transition-all active:scale-90"
+                    class="action-icon absolute right-0 flex items-center justify-center text-[var(--icon-main)] hover:text-[#07C160] hover:bg-[#07C160]/10 transition-all active:scale-90 echo-button-sized echo-button-icon"
                     :disabled="wxQr.isLoading"
                     @click="loadWxQr"
                   >
@@ -1066,23 +1081,17 @@ onUnmounted(() => {
                 <TabsList
                   class="login-method-list grid! grid-cols-5 gap-2 h-auto! w-full items-stretch"
                 >
-                  <Tooltip
+                  <TabsTrigger
                     v-for="method in loginMethods"
                     :key="method.value"
-                    :content="`${method.label}登录`"
+                    :value="method.value"
+                    :data-tone="method.tone"
+                    :aria-label="`${method.label}登录`"
+                    class="login-method-trigger group h-14! pb-0! flex-col! items-center! justify-center! gap-1 rounded-2xl border border-transparent opacity-65! hover:opacity-100! data-[state=active]:opacity-100! [&_.active-line]:hidden"
                   >
-                    <template #trigger>
-                      <TabsTrigger
-                        :value="method.value"
-                        :data-tone="method.tone"
-                        :aria-label="`${method.label}登录`"
-                        class="login-method-trigger group h-14! pb-0! flex-col! items-center! justify-center! gap-1 rounded-2xl border border-transparent opacity-65! hover:opacity-100! data-[state=active]:opacity-100! [&_.active-line]:hidden"
-                      >
-                        <Icon :icon="method.icon" width="20" height="20" />
-                        <span class="text-[10px] leading-none font-black">{{ method.label }}</span>
-                      </TabsTrigger>
-                    </template>
-                  </Tooltip>
+                    <Icon :icon="method.icon" width="20" height="20" />
+                    <span class="text-[10px] leading-none font-black">{{ method.label }}</span>
+                  </TabsTrigger>
                 </TabsList>
               </div>
             </div>

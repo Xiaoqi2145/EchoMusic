@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { watchUserSession } from '@/utils/watchUserSession';
+
 import { computed } from 'vue';
 import { useRouter } from 'vue-router';
 import Dialog from '@/components/ui/Dialog.vue';
@@ -10,6 +12,8 @@ const router = useRouter();
 const authStore = useAuthStore();
 const userStore = useUserStore();
 
+watchUserSession(userStore, () => authStore.hideSessionExpiredDialog());
+
 const open = computed({
   get: () => authStore.sessionExpiredDialogOpen,
   set: (value: boolean) => {
@@ -19,9 +23,8 @@ const open = computed({
 
 const handleLogin = async () => {
   authStore.hideSessionExpiredDialog();
-  userStore.logout();
   if (router.currentRoute.value.name !== 'login') {
-    await router.push({ name: 'login' });
+    await router.push({ name: 'login', query: { from: router.currentRoute.value.fullPath } });
   }
 };
 </script>
@@ -37,7 +40,7 @@ const handleLogin = async () => {
       <Button
         class="auth-expired-btn auth-expired-btn--ghost"
         variant="outline"
-        size="sm"
+        size="default"
         @click="authStore.hideSessionExpiredDialog()"
       >
         稍后再说
@@ -45,7 +48,7 @@ const handleLogin = async () => {
       <Button
         class="auth-expired-btn auth-expired-btn--primary"
         variant="primary"
-        size="sm"
+        size="default"
         @click="handleLogin"
       >
         去登录
@@ -67,8 +70,5 @@ const handleLogin = async () => {
 
 .auth-expired-btn--ghost {
   @apply text-text-secondary hover:text-text-main;
-}
-
-.auth-expired-btn--primary {
 }
 </style>

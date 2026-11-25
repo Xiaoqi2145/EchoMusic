@@ -25,6 +25,7 @@ const textConversionOptions = [
   { label: '原文', value: 'none' },
   { label: '转简体', value: 'simplified' },
   { label: '转繁体', value: 'traditional' },
+  { label: '转异体繁体', value: 'traditional-variants' },
   { label: '转台湾正体', value: 'traditional-tw' },
   { label: '转香港繁体', value: 'traditional-hk' },
 ];
@@ -130,7 +131,7 @@ const updateLyricOffsetStep = (value: string) => {
       <div class="flex shrink-0 items-center gap-2">
         <button
           type="button"
-          class="settings-action"
+          class="settings-action echo-button-sized echo-button-standard"
           :disabled="globalOffsetSeconds === 0"
           @click="lyricStore.setGlobalTimeOffset(0)"
         >
@@ -182,7 +183,7 @@ const updateLyricOffsetStep = (value: string) => {
         </div>
         <div class="flex items-center gap-2">
           <button
-            class="settings-action"
+            class="settings-action echo-button-sized echo-button-standard"
             v-if="settingStore.lyricFilterPattern"
             type="button"
             @click="settingStore.lyricFilterPattern = ''"

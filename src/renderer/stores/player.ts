@@ -22,6 +22,7 @@ import {
   spatialAudioEffectOptions,
 } from '../../shared/audioEffectSupport';
 import { dspProviderRestorePatch } from '../../shared/dspProviderSettings';
+import { PLAYER_SESSION_KEYS } from '../../shared/playerSession';
 
 import { createPlayerState } from './player/state';
 import { capturePlayerSession, restorePlayerSession } from './player/session';
@@ -29,11 +30,15 @@ import { createSleepTimer } from './player/sleepTimer';
 import { createPlaybackManager } from './player/playback';
 import { createAudioManager } from './player/audio';
 import { createResolver } from './player/resolver';
+import { useSongQualityAccessStore } from './songQualityAccess';
 import { createHistoryManager } from './player/history';
 import { createListeningTimeManager } from './player/listeningTime';
+import { createListenHistory } from './player/listenHistory';
+import { useHistoryStore } from './historyStore';
 import { createDeviceManager } from './player/device';
 import { createSpatialAudioSupport } from './player/spatialAudioSupport';
 import { shouldShowPlaybackBuffering } from './player/progressStatus';
+import { watchPlaybackNoticeToasts } from './player/noticeToast';
 import {
   createPlayerEventBus,
   type PlayerEventName,
@@ -75,6 +80,7 @@ export const usePlayerStore = defineStore(
     const settingStore = useSettingStore();
     const lyricStore = useLyricStore();
     const toastStore = useToastStore();
+    watchPlaybackNoticeToasts(state, toastStore);
     let disposeRuntimeSessionSync: (() => void) | null = null;
     onScopeDispose(() => disposeRuntimeSessionSync?.());
     let resolveInitialization!: () => void;
@@ -82,9 +88,31 @@ export const usePlayerStore = defineStore(
       resolveInitialization = resolve;
     });
 
-    const resolver = createResolver(state, playlistStore, settingStore);
+    const resolver = createResolver(
+      state,
+      playlistStore,
+      settingStore,
+      useSongQualityAccessStore(),
+    );
     const historyManager = createHistoryManager(state);
     const listeningTimeManager = createListeningTimeManager(state);
+    // 本地收听时长累计：与登录/远端上报无关，纯本地历史统计
+    const localListenHistory = createListenHistory({
+      now: () => performance.now(),
+      blocked: () =>
+        !getPlaybackIsPlaying(state) ||
+        getPlaybackIsLoading(state) ||
+        state.awaitingTrackLoad ||
+        state.stallRecovering ||
+        state.nativeSeekActive ||
+        state.seekTargetTime !== null,
+      record: (song, listenedMs) => useHistoryStore().addListenTime(song, listenedMs),
+      onError: (error) => logger.warn('PlayerStore', 'Local listen time settle failed', error),
+    });
+    // 页面关闭前尽力结算最后一段；强退/崩溃由 60s 周期结算兜底
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', () => localListenHistory.stop());
+    }
 
     // 播放生命周期事件总线：随 store 单例创建，全程存活，供插件等订阅方感知播放事件
     const playerEvents = createPlayerEventBus();
@@ -101,10 +129,13 @@ export const usePlayerStore = defineStore(
       ...extra,
     });
     const emitPlayerEvent = (event: PlayerEventName, extra?: Partial<PlayerEventPayload>) => {
-      if (event === 'seek' || event === 'play' || event === 'pause')
+      if (event === 'seek' || event === 'play' || event === 'pause') {
         listeningTimeManager.resetPosition();
+        localListenHistory.resetPosition();
+      }
       if (event === 'trackchange' || event === 'ended' || event === 'error') {
         void listeningTimeManager.flush(event === 'ended' ? '完整播放' : '中断播放');
+        localListenHistory.flush();
       }
       playerEvents.emit(event, getPlayerEventPayload(event, extra));
     };
@@ -247,6 +278,7 @@ export const usePlayerStore = defineStore(
       }
       const requestSeq = ++state.playbackRequestSeq;
       const refreshTrackId = String(state.currentTrackId);
+      state.mvAudioFallbackFailureReason = '';
       const isRefreshCurrent = () =>
         requestSeq === state.playbackRequestSeq && String(state.currentTrackId) === refreshTrackId;
       const track = findTrackById(state.currentTrackId, state.currentPlaylist, playlistStore);
@@ -262,6 +294,10 @@ export const usePlayerStore = defineStore(
         playbackManager.clearGaplessPreparedSource();
         state.audioEffectError = '';
         const isEffectChange = state.audioEffect !== state.currentResolvedAudioEffect;
+        const sourceSwitchNoticePrefix =
+          state.currentCloudSourceOverrideTrackId === refreshTrackId
+            ? 'audio-source'
+            : 'audio-quality';
         state.pendingSettingRefresh = false;
         const wasPlaying = getPlaybackIsPlaying(state);
         const seamless = options?.seamless === true && wasPlaying && !!state.currentAudioUrl;
@@ -283,11 +319,14 @@ export const usePlayerStore = defineStore(
             reuseRelateGoods: true,
           });
         } catch (error) {
-          if (requestSeq !== state.playbackRequestSeq) return;
+          if (!isRefreshCurrent()) return;
           if (seamless) {
             showPlaybackNotice(
-              isEffectChange ? 'audio-effect-apply-failed' : 'audio-url-unavailable',
+              isEffectChange
+                ? 'audio-effect-apply-failed'
+                : `${sourceSwitchNoticePrefix}-unavailable`,
               track,
+              error,
             );
             logger.error(
               'PlayerStore',
@@ -303,6 +342,7 @@ export const usePlayerStore = defineStore(
           showPlaybackNotice(
             isEffectChange ? 'audio-effect-apply-failed' : 'audio-url-unavailable',
             track,
+            error,
           );
           logger.error('PlayerStore', 'Refresh track source resolution failed:', error);
           return;
@@ -314,11 +354,26 @@ export const usePlayerStore = defineStore(
           resolvedQuality: resolved.quality,
           elapsedMs: Date.now() - refreshStartedAt,
         });
+        if (
+          seamless &&
+          !isEffectChange &&
+          sourceSwitchNoticePrefix === 'audio-quality' &&
+          resolved.quality !== requestedQuality &&
+          resolved.qualityFailureReason
+        ) {
+          // Resolving a lower quality does not mean the requested switch succeeded.
+          // Keep the audible source instead of reopening the fallback and losing the cause.
+          showPlaybackNotice('audio-quality-unavailable', track, resolved.qualityFailureReason);
+          return;
+        }
         if (!resolved.url) {
           if (seamless) {
             showPlaybackNotice(
-              isEffectChange ? 'audio-effect-apply-failed' : 'audio-url-unavailable',
+              isEffectChange
+                ? 'audio-effect-apply-failed'
+                : `${sourceSwitchNoticePrefix}-unavailable`,
               track,
+              resolved.failureReason,
             );
             return;
           }
@@ -329,6 +384,7 @@ export const usePlayerStore = defineStore(
           showPlaybackNotice(
             isEffectChange ? 'audio-effect-apply-failed' : 'audio-url-unavailable',
             track,
+            resolved.failureReason,
           );
           return;
         }
@@ -386,11 +442,14 @@ export const usePlayerStore = defineStore(
             if (!switched) throw lastError ?? new Error('No playable source candidate');
           } else await engine.setSource(playbackSource, { force: true });
         } catch (error) {
-          if (requestSeq === state.playbackRequestSeq) {
+          if (isRefreshCurrent()) {
             if (seamless) {
               showPlaybackNotice(
-                isEffectChange ? 'audio-effect-apply-failed' : 'playback-failed',
+                isEffectChange
+                  ? 'audio-effect-apply-failed'
+                  : `${sourceSwitchNoticePrefix}-switch-failed`,
                 track,
+                error,
               );
             } else {
               abortNativeTrackLoad(state);
@@ -400,6 +459,7 @@ export const usePlayerStore = defineStore(
               showPlaybackNotice(
                 isEffectChange ? 'audio-effect-apply-failed' : 'playback-failed',
                 track,
+                error,
               );
             }
           }
@@ -584,7 +644,7 @@ export const usePlayerStore = defineStore(
         impulseResponseMix: file ? settingStore.getImpulseResponseMix(file.id) : undefined,
       });
     };
-    const showPlaybackNotice = (code: string, track?: Song | null) => {
+    const showPlaybackNotice = (code: string, track?: Song | null, error?: unknown) => {
       const userStore = useUserStore();
       const vipInfo = (userStore.info?.extendsInfo?.vip as any) || {};
       const busiVip: any[] = vipInfo?.busi_vip || [];
@@ -598,11 +658,26 @@ export const usePlayerStore = defineStore(
         autoNextEnabled: settingStore.autoNext,
         autoNextDelaySeconds: settingStore.autoNextDelaySeconds,
         isUserNovip,
+        error,
+        mvAudioFallbackFailureReason: state.mvAudioFallbackFailureReason,
       });
       if (code.startsWith('audio-effect-')) {
-        // Effect feedback is not a playback error: keep the player/lyric error badge clear.
+        // Effect feedback stays inline and does not trigger a playback-error toast.
         if (state.playbackNotice?.code.startsWith('audio-effect-')) state.playbackNotice = null;
         state.audioEffectError = notice.reason;
+        return;
+      }
+      if (code.startsWith('audio-quality-') || code.startsWith('audio-source-')) {
+        // The previous source is still playing: report the failed operation without
+        // putting the song into the fatal playback-error/recovery state.
+        const trackName = String(track?.name ?? '').trim();
+        toastStore.standard(
+          [notice.reason, notice.detail].filter(Boolean).join('\n'),
+          'warning',
+          6000,
+          undefined,
+          trackName ? `${notice.title} · ${trackName}` : notice.title,
+        );
         return;
       }
       state.playbackNotice = notice;
@@ -676,6 +751,7 @@ export const usePlayerStore = defineStore(
       () => {
         void listeningTimeManager.flush('完整播放');
       },
+      () => localListenHistory.stop(),
     );
     let audioDeviceListListenerRegistered = false;
 
@@ -777,7 +853,7 @@ export const usePlayerStore = defineStore(
       let snapshot = {
         defaultAudioQuality: settingStore.defaultAudioQuality,
         compatibilityMode: settingStore.compatibilityMode,
-        viperTapeQualityEnabled: settingStore.viperTapeQualityEnabled,
+        viperQualityEnabled: settingStore.viperQualityEnabled,
         volumeFade: settingStore.volumeFade,
         volumeFadeTime: settingStore.volumeFadeTime,
         trackTransitionMode: settingStore.effectiveTrackTransitionMode,
@@ -838,77 +914,102 @@ export const usePlayerStore = defineStore(
         { flush: 'post' },
       );
       // 保存取消函数，以便在需要时清理订阅
-      const unsubscribeSettings = settingStore.$subscribe(() => {
-        const compatibilityChanged = settingStore.compatibilityMode !== snapshot.compatibilityMode;
-        const viperTapeChanged =
-          settingStore.viperTapeQualityEnabled !== snapshot.viperTapeQualityEnabled;
-        const qualityPolicyChanged = compatibilityChanged || viperTapeChanged;
-        const shouldRefresh =
-          (state.currentAudioQualityOverride === null &&
-            settingStore.defaultAudioQuality !== snapshot.defaultAudioQuality) ||
-          qualityPolicyChanged;
-        const shouldUpdateFade =
-          settingStore.volumeFade !== snapshot.volumeFade ||
-          settingStore.volumeFadeTime !== snapshot.volumeFadeTime;
-        const shouldUpdateGapless =
-          settingStore.effectiveTrackTransitionMode !== snapshot.trackTransitionMode ||
-          settingStore.fadeCrossSecs !== snapshot.fadeCrossSecs ||
-          settingStore.automixMatchTempo !== snapshot.automixMatchTempo;
-        const shouldUpdateOutputDevice =
-          settingStore.outputDevice !== snapshot.outputDevice ||
-          settingStore.exclusiveAudioDevice !== snapshot.exclusiveAudioDevice;
-        const shouldUpdateStallTimeout =
-          settingStore.playbackStallTimeout !== snapshot.playbackStallTimeout;
-        const shouldUpdateVolumeNormalization =
-          settingStore.volumeNormalization !== snapshot.volumeNormalization;
-        const shouldUpdateReferenceLufs =
-          settingStore.volumeNormalizationLufs !== snapshot.volumeNormalizationLufs;
-        snapshot = {
-          defaultAudioQuality: settingStore.defaultAudioQuality,
-          compatibilityMode: settingStore.compatibilityMode,
-          viperTapeQualityEnabled: settingStore.viperTapeQualityEnabled,
-          volumeFade: settingStore.volumeFade,
-          volumeFadeTime: settingStore.volumeFadeTime,
-          trackTransitionMode: settingStore.effectiveTrackTransitionMode,
-          fadeCrossSecs: settingStore.fadeCrossSecs,
-          automixMatchTempo: settingStore.automixMatchTempo,
-          outputDevice: settingStore.outputDevice,
-          exclusiveAudioDevice: settingStore.exclusiveAudioDevice,
-          playbackStallTimeout: settingStore.playbackStallTimeout,
-          pauseOnOutputDeviceDisconnect: settingStore.pauseOnOutputDeviceDisconnect,
-          volumeNormalization: settingStore.volumeNormalization,
-          volumeNormalizationLufs: settingStore.volumeNormalizationLufs,
-        };
-        if (shouldRefresh) {
-          const refreshing =
-            state.audioSourceRefreshRequestSeq != null &&
-            state.audioSourceRefreshRequestSeq === state.playbackRequestSeq;
-          const requestedQuality =
-            state.currentAudioQualityOverride ?? settingStore.defaultAudioQuality;
-          const alreadyRequested =
-            refreshing &&
-            state.audioSourceRefreshQuality === requestedQuality &&
-            !qualityPolicyChanged;
-          if (!alreadyRequested) {
-            if (refreshing || getPlaybackIsLoading(state) || state.pendingSettingRefresh)
-              state.pendingSettingRefresh = true;
-            else void refreshCurrentTrack({ seamless: true });
+      // 显式 watch 播放相关的 14 个设置字段，替代对整个 settings 树的 $subscribe 深遍历
+      // （settings 是最大的持久化 store，任一字段突变都不应触发全树 traverse）
+      const unsubscribeSettings = watch(
+        () =>
+          [
+            settingStore.defaultAudioQuality,
+            settingStore.compatibilityMode,
+            settingStore.viperQualityEnabled,
+            settingStore.volumeFade,
+            settingStore.volumeFadeTime,
+            settingStore.effectiveTrackTransitionMode,
+            settingStore.fadeCrossSecs,
+            settingStore.automixMatchTempo,
+            settingStore.outputDevice,
+            settingStore.exclusiveAudioDevice,
+            settingStore.playbackStallTimeout,
+            settingStore.pauseOnOutputDeviceDisconnect,
+            settingStore.volumeNormalization,
+            settingStore.volumeNormalizationLufs,
+          ] as const,
+        () => {
+          const compatibilityChanged =
+            settingStore.compatibilityMode !== snapshot.compatibilityMode;
+          const viperQualityChanged =
+            settingStore.viperQualityEnabled !== snapshot.viperQualityEnabled;
+          const qualityPolicyChanged = compatibilityChanged || viperQualityChanged;
+          const shouldRefresh =
+            (state.currentAudioQualityOverride === null &&
+              settingStore.defaultAudioQuality !== snapshot.defaultAudioQuality) ||
+            qualityPolicyChanged;
+          const shouldUpdateFade =
+            settingStore.volumeFade !== snapshot.volumeFade ||
+            settingStore.volumeFadeTime !== snapshot.volumeFadeTime;
+          const shouldUpdateGapless =
+            settingStore.effectiveTrackTransitionMode !== snapshot.trackTransitionMode ||
+            settingStore.fadeCrossSecs !== snapshot.fadeCrossSecs ||
+            settingStore.automixMatchTempo !== snapshot.automixMatchTempo;
+          const shouldUpdateOutputDevice =
+            settingStore.outputDevice !== snapshot.outputDevice ||
+            settingStore.exclusiveAudioDevice !== snapshot.exclusiveAudioDevice;
+          const shouldUpdateStallTimeout =
+            settingStore.playbackStallTimeout !== snapshot.playbackStallTimeout;
+          const shouldUpdateVolumeNormalization =
+            settingStore.volumeNormalization !== snapshot.volumeNormalization;
+          const shouldUpdateReferenceLufs =
+            settingStore.volumeNormalizationLufs !== snapshot.volumeNormalizationLufs;
+          snapshot = {
+            defaultAudioQuality: settingStore.defaultAudioQuality,
+            compatibilityMode: settingStore.compatibilityMode,
+            viperQualityEnabled: settingStore.viperQualityEnabled,
+            volumeFade: settingStore.volumeFade,
+            volumeFadeTime: settingStore.volumeFadeTime,
+            trackTransitionMode: settingStore.effectiveTrackTransitionMode,
+            fadeCrossSecs: settingStore.fadeCrossSecs,
+            automixMatchTempo: settingStore.automixMatchTempo,
+            outputDevice: settingStore.outputDevice,
+            exclusiveAudioDevice: settingStore.exclusiveAudioDevice,
+            playbackStallTimeout: settingStore.playbackStallTimeout,
+            pauseOnOutputDeviceDisconnect: settingStore.pauseOnOutputDeviceDisconnect,
+            volumeNormalization: settingStore.volumeNormalization,
+            volumeNormalizationLufs: settingStore.volumeNormalizationLufs,
+          };
+          if (shouldRefresh) {
+            const refreshing =
+              state.audioSourceRefreshRequestSeq != null &&
+              state.audioSourceRefreshRequestSeq === state.playbackRequestSeq;
+            const requestedQuality =
+              state.currentAudioQualityOverride ?? settingStore.defaultAudioQuality;
+            const alreadyRequested =
+              refreshing &&
+              state.audioSourceRefreshQuality === requestedQuality &&
+              !qualityPolicyChanged;
+            if (!alreadyRequested) {
+              if (refreshing || getPlaybackIsLoading(state) || state.pendingSettingRefresh)
+                state.pendingSettingRefresh = true;
+              else void refreshCurrentTrack({ seamless: true });
+            }
           }
-        }
-        if (shouldUpdateFade && getPlaybackIsPlaying(state)) {
-          void audioManager.fadeVolume(state.volume, { durationMs: 120, respectUserVolume: false });
-        }
-        // Reprepare pending plans, but let a transition already rendering finish normally.
-        if (shouldUpdateGapless) playbackManager.invalidateGaplessForSettings();
-        if (shouldUpdateOutputDevice)
-          void deviceManager.applyOutputDevice(settingStore.outputDevice);
-        if (shouldUpdateStallTimeout)
-          engine.setStallTimeout(settingStore.playbackStallTimeout ?? 8);
-        if (shouldUpdateVolumeNormalization)
-          audioManager.setVolumeNormalization(settingStore.volumeNormalization);
-        if (shouldUpdateReferenceLufs)
-          audioManager.setReferenceLufs(settingStore.volumeNormalizationLufs);
-      });
+          if (shouldUpdateFade && getPlaybackIsPlaying(state)) {
+            void audioManager.fadeVolume(state.volume, {
+              durationMs: 120,
+              respectUserVolume: false,
+            });
+          }
+          // Reprepare pending plans, but let a transition already rendering finish normally.
+          if (shouldUpdateGapless) playbackManager.invalidateGaplessForSettings();
+          if (shouldUpdateOutputDevice)
+            void deviceManager.applyOutputDevice(settingStore.outputDevice);
+          if (shouldUpdateStallTimeout)
+            engine.setStallTimeout(settingStore.playbackStallTimeout ?? 8);
+          if (shouldUpdateVolumeNormalization)
+            audioManager.setVolumeNormalization(settingStore.volumeNormalization);
+          if (shouldUpdateReferenceLufs)
+            audioManager.setReferenceLufs(settingStore.volumeNormalizationLufs);
+        },
+      );
       // 返回清理函数
       return () => {
         unsubscribePauseOnDeviceDisconnect();
@@ -1106,6 +1207,7 @@ export const usePlayerStore = defineStore(
           }
           engine.adoptPreparedSource(state.currentPlaybackSource ?? state.currentAudioUrl);
           engine.adoptPreparedTrackLoudness(state.currentResolvedAudioLoudness);
+          void playbackManager.completeEmbeddedMetadata();
           const track = state.currentTrackSnapshot!;
           const mediaMeta = buildMediaMeta(track);
           if (mediaMeta)
@@ -1130,27 +1232,47 @@ export const usePlayerStore = defineStore(
         }
       }
       disposeRuntimeSessionSync?.();
+      // 会话同步标量化：全部 SESSION 字段（playerSession.ts 的 PLAYER_SESSION_KEYS）
+      // 与队列状态均为整体替换更新，引用/标量浅比较即可覆盖原 deep traverse 的触发面，
+      // 避免对含整个队列数组的 session 做深度遍历，以及队列引用变化时
+      // 每次都全队列 JSON 序列化 + IPC。
       disposeRuntimeSessionSync = watch(
-        () => ({
-          session: capturePlayerSession(
-            state,
-            playlistStore.getQueueById(state.currentSourceQueueId),
-          ),
-          ready: state.playbackIntent.phase === 'ready' && !state.awaitingTrackLoad,
-        }),
-        ({ session, ready }) => {
+        () => {
+          const queue = playlistStore.getQueueById(state.currentSourceQueueId);
+          return [
+            // 直接派生自共享键表，避免手写副本随 PLAYER_SESSION_KEYS 演进而漂移。
+            ...PLAYER_SESSION_KEYS.map((key) => state[key]),
+            queue,
+            queue?.playbackRevision,
+            queue?.currentTrackId,
+            queue?.updatedAt,
+            state.playbackIntent.phase,
+            state.awaitingTrackLoad,
+          ];
+        },
+        () => {
           const bridge = window.electron?.player;
+          const ready = state.playbackIntent.phase === 'ready' && !state.awaitingTrackLoad;
           let request: Promise<void> | undefined;
           if (!state.currentTrackId) {
             request = bridge?.syncRuntimeSession?.(null);
           } else if (ready && state.nativeTrackSeq && state.currentAudioUrl) {
-            request = bridge?.syncRuntimeSession?.(JSON.parse(JSON.stringify(session)));
+            request = bridge?.syncRuntimeSession?.(
+              JSON.parse(
+                JSON.stringify(
+                  capturePlayerSession(
+                    state,
+                    playlistStore.getQueueById(state.currentSourceQueueId),
+                  ),
+                ),
+              ),
+            );
           }
           void request?.catch((error) =>
             logger.warn('Player', 'Failed to sync live playback session', error),
           );
         },
-        { deep: true, immediate: true },
+        { immediate: true },
       );
       audioManager.setVolume(state.volume);
       engine.setPlaybackRate(state.playbackRate);
@@ -1238,6 +1360,11 @@ export const usePlayerStore = defineStore(
           state.currentTime = currentTime;
           state.currentTimeUpdatedAt = payload?.sampledAt ?? now;
           listeningTimeManager.tick();
+          localListenHistory.tick(
+            state.currentTrackSnapshot,
+            state.currentTime,
+            state.playbackRate,
+          );
           void playbackManager.prepareGaplessNext();
           if (now - lastEventTimeUpdate >= EVENT_TIMEUPDATE_MS) {
             lastEventTimeUpdate = now;
@@ -1323,6 +1450,7 @@ export const usePlayerStore = defineStore(
           }
           // 新文件真正加载完成，解除切歌加载护栏，放行后续进度回报
           if (!bindNativeTrackLoad(state, payloadSeq)) return;
+          void playbackManager.completeEmbeddedMetadata();
           state.playbackEnded = false;
           setEnginePlaybackStatus(state, 'loading');
           // 补回加载窗口内被丢弃的真实时长，避免进度条最大值停留在 0
@@ -1412,7 +1540,8 @@ export const usePlayerStore = defineStore(
               }
             }
 
-            const triedFallback = await playbackManager.tryNextAudioCandidate({
+            const triedFallback = await playbackManager.recoverAudioSource({
+              error: detail,
               reason: 'player-error',
               position: state.currentTime,
             });
@@ -1421,7 +1550,7 @@ export const usePlayerStore = defineStore(
 
             state.lastError = (event as any)?.type ?? 'playback-error';
             setEnginePlaybackStatus(state, 'error');
-            showPlaybackNotice('playback-failed', state.currentTrackSnapshot);
+            showPlaybackNotice('playback-failed', state.currentTrackSnapshot, detail);
             playbackManager.applyFailedPlaybackState({ keepResolvedSource: true });
             settingStore.syncPreventSleep(false);
             if (!state.autoNextSuppressed && settingStore.autoNext && state.currentPlaylist?.length)

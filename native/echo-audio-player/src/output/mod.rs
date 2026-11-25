@@ -24,13 +24,16 @@ pub(crate) use cpal_shared::fill_output_reusing;
 
 pub(crate) type OutputStartSender = SyncSender<Result<(), String>>;
 
+/// 输出线程在启动中途被弃用（设备切换 / 启动看门狗超时）时回报给确认通道的消息。
+pub(crate) const OUTPUT_START_CANCELLED_MESSAGE: &str = "audio output startup was cancelled";
+
 #[derive(Clone, Debug)]
 pub(crate) struct OutputStopToken {
     stopped: Arc<AtomicBool>,
 }
 
 impl OutputStopToken {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             stopped: Arc::new(AtomicBool::new(false)),
         }
@@ -51,7 +54,7 @@ pub(crate) struct AudioOutputHandle {
 }
 
 impl AudioOutputHandle {
-    fn new(stop: OutputStopToken, thread: JoinHandle<()>) -> Self {
+    pub(crate) fn new(stop: OutputStopToken, thread: JoinHandle<()>) -> Self {
         Self {
             stop,
             thread: Some(thread),
@@ -273,6 +276,21 @@ pub(crate) fn output_buffer_mode_for_frames(frames: u32) -> String {
     }
 }
 
+/// 进程内已成功初始化、尚未释放的 WASAPI 输出流数量（诊断用；其他后端恒为 0）。
+/// 注意口径：仍卡在 `Initialize` 里的 client 不计入，这类情况由启动探针的
+/// `gate_holder_age_ms` 反映，两者配合才能区分「上一代流占着端点」与
+/// 「端点本身初始化慢」。
+pub(crate) fn live_output_stream_count() -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        wasapi::live_output_stream_count()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
 pub(crate) fn is_disconnect_recovery_reason(reason: &str) -> bool {
     reason == "device-not-available" || reason == "stream-invalidated"
 }
@@ -417,10 +435,7 @@ pub(crate) fn output_start_was_cancelled(
     if !stop.should_stop(shared) {
         return false;
     }
-    report_output_start(
-        start_notify,
-        Err("audio output startup was cancelled".to_string()),
-    );
+    report_output_start(start_notify, Err(OUTPUT_START_CANCELLED_MESSAGE.to_string()));
     true
 }
 

@@ -56,7 +56,7 @@ import { useScrollContainer } from '@/composables/usePageScroll';
 import { useStickyTabsLayout } from '@/composables/useStickyTabsLayout';
 import { isRecord } from '../../../shared/object';
 import { PagedSongLoader } from '@/utils/PagedSongLoader';
-import { captureUserSession } from '@/utils/userSession';
+import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import { filterSongsByQuery, sortSongs } from '@/utils/songList';
 
 const router = useRouter();
@@ -165,13 +165,7 @@ const isFavoriteAlbum = computed(() => {
 const togglingFavorite = ref(false);
 let favoriteGeneration = 0;
 watch(
-  [
-    getAlbumId,
-    () => userStore.isLoggedIn,
-    () => userStore.accountRevision,
-    () => userStore.info?.userid ?? userStore.info?.userId,
-    () => userStore.info?.token,
-  ],
+  [getAlbumId, ...userSessionSources(userStore)],
   () => {
     favoriteGeneration++;
     togglingFavorite.value = false;
@@ -581,8 +575,11 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
           ref="sliverHeaderRef"
           typeLabel="ALBUM"
           :title="album.name"
+          :description="album.intro"
+          @description-click="showIntroDialog = true"
           :coverUrl="album.pic"
           :hasDetails="true"
+          distribute-details
           :expandedHeight="196"
         >
           <template #cover="{ expanded, borderRadius }">
@@ -598,7 +595,7 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
             />
           </template>
           <template #details>
-            <div class="flex flex-col gap-1.5 text-text-secondary">
+            <div class="contents text-text-secondary">
               <div class="album-artist-line">
                 <template
                   v-for="(artistItem, index) in albumArtists"
@@ -647,17 +644,17 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
             <template v-if="activeTab === 'songs'">
               <Button
                 variant="unstyled"
-                size="none"
+                size="icon"
                 @click="handlePlayAll"
-                class="action-icon p-2 hover:bg-[var(--control-hover-bg)] text-primary-text"
+                class="action-icon hover:bg-[var(--control-hover-bg)] text-primary-text"
               >
                 <Icon :icon="iconPlay" width="20" height="20" />
               </Button>
               <Button
                 variant="unstyled"
-                size="none"
+                size="icon"
                 @click="openBatchDrawer"
-                class="action-icon p-2 hover:bg-[var(--control-hover-bg)] icon-action"
+                class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
               >
                 <Icon :icon="iconList" width="18" height="18" />
               </Button>
@@ -666,17 +663,17 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
             <Button
               v-if="userStore.isLoggedIn"
               variant="unstyled"
-              size="none"
+              size="icon"
               @click="toggleFavoriteAlbum"
-              class="action-icon p-2 hover:bg-[var(--control-hover-bg)] text-red-500"
+              class="action-icon hover:bg-[var(--control-hover-bg)] text-red-500"
             >
               <Icon :icon="isFavoriteAlbum ? iconHeartFilled : iconHeart" width="18" height="18" />
             </Button>
             <Button
               variant="unstyled"
-              size="none"
+              size="icon"
               @click="handleShareAlbum"
-              class="action-icon p-2 hover:bg-[var(--control-hover-bg)] icon-action"
+              class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
             >
               <Icon :icon="iconShare" width="18" height="18" />
             </Button>
@@ -684,22 +681,6 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
         </SliverHeader>
 
         <BatchActionDrawer v-model:open="showBatchDrawer" :songs="songs" />
-
-        <div v-if="album.intro" class="px-6 pt-1.5 pb-1.5">
-          <div class="text-[15px] font-semibold text-text-main">专辑介绍</div>
-          <div class="mt-1.5 text-[12px] leading-relaxed text-text-secondary line-clamp-1">
-            {{ album.intro }}
-          </div>
-          <Button
-            variant="unstyled"
-            size="none"
-            type="button"
-            class="mt-0.5 text-[11px] font-semibold text-primary-text"
-            @click="showIntroDialog = true"
-          >
-            查看详情
-          </Button>
-        </div>
 
         <!-- 2. Sticky Tabs + 表头 -->
         <Tabs
@@ -731,9 +712,9 @@ const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
                     <SongSearchInput v-model="searchQuery" />
                     <Button
                       variant="unstyled"
-                      size="none"
+                      size="icon"
                       @click="handleLocate"
-                      class="action-icon song-locate-btn p-2"
+                      class="action-icon song-locate-btn"
                       tooltip="定位当前播放"
                     >
                       <Icon :icon="iconCurrentLocation" width="18" height="18" />

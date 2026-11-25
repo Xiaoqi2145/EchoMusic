@@ -1,24 +1,18 @@
 <script setup lang="ts">
-import Tag from '@/components/ui/Tag.vue';
 import Tooltip from '@/components/ui/Tooltip.vue';
-
+import { vTooltip } from '@/components/ui/tooltip';
+import Tag from '@/components/ui/Tag.vue';
+import SliderRoot from '@/components/ui/SliderRoot.vue';
 import { computed, nextTick, ref, shallowRef, useId, watch } from 'vue';
 import { useThrottleFn } from '@vueuse/core';
-import {
-  SliderRoot,
-  SliderTrack,
-  SliderRange,
-  SliderThumb,
-  TabsRoot,
-  TabsList,
-  TabsTrigger,
-  TabsContent,
-} from 'reka-ui';
+import { SliderTrack, SliderRange, SliderThumb, TabsRoot, TabsContent } from 'reka-ui';
 import { Icon } from '@iconify/vue';
 import Popover from '@/components/ui/Popover.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import Button from '@/components/ui/Button.vue';
 import CustomTabBar from '@/components/ui/CustomTabBar.vue';
+import TabsList from '@/components/ui/TabsList.vue';
+import TabsTrigger from '@/components/ui/TabsTrigger.vue';
 import Badge from '@/components/ui/Badge.vue';
 import Select from '@/components/ui/Select.vue';
 import Switch from '@/components/ui/Switch.vue';
@@ -58,13 +52,11 @@ interface Props {
   variant?: 'lyric' | 'bar';
   side?: 'top' | 'bottom';
   open?: boolean;
-  showArrow?: boolean;
 }
 const props = withDefaults(defineProps<Props>(), {
   variant: 'bar',
   side: 'top',
   open: undefined,
-  showArrow: true,
 });
 const emit = defineEmits<{ 'update:open': [open: boolean] }>();
 
@@ -341,7 +333,8 @@ const providerControls = computed<DspProviderControl[]>(() =>
 const providerPresets = computed(() => providerManifest.value?.presets ?? []);
 // The active graph's format is not an engine capability boundary. Selecting a
 // preset may rebuild the graph at one of the preset's declared sample rates.
-const providerPresetDescription = (preset: DspProviderPreset) => preset.description;
+const providerPresetDescription = (preset: DspProviderPreset) =>
+  preset.description !== preset.label ? preset.description : undefined;
 const providerDisplayName = computed(
   () =>
     providerManifest.value?.displayName?.trim() ||
@@ -793,12 +786,12 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 
 <template>
   <Popover
+    :show-arrow="false"
     v-model:open="effectPopoverOpen"
-    :trigger="props.open !== undefined || providerSettingsOpen ? 'click' : 'hover'"
+    trigger="click"
     :side="side"
-    align="end"
+    align="center"
     :side-offset="8"
-    :show-arrow="props.showArrow"
     content-class="effect-popover"
   >
     <template #trigger>
@@ -807,6 +800,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
         size="none"
         type="button"
         class="playback-action relative p-2 transition-all hover:scale-110 active:scale-90"
+        tooltip="音效与均衡器"
         aria-label="音效与均衡器"
       >
         <span class="inline-flex w-5 h-5 items-center justify-center">
@@ -839,26 +833,19 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
         >
           均衡器
         </button>
-        <Tooltip :content="spatialEffectActive ? '当前正在使用空间音效' : undefined">
-          <template #trigger>
-            <button
-              class="sidebar-item"
-              :class="{
-                'is-active': activeTab === 'irs',
-                'contains-active': spatialEffectActive,
-              }"
-              :aria-label="spatialEffectActive ? '当前正在使用空间音效' : undefined"
-              @click="selectTab('irs')"
-            >
-              <span>音效</span>
-              <span
-                v-if="spatialEffectActive"
-                class="sidebar-current-dot"
-                aria-hidden="true"
-              ></span>
-            </button>
-          </template>
-        </Tooltip>
+        <button
+          v-tooltip="spatialEffectActive ? '当前正在使用空间音效' : undefined"
+          class="sidebar-item"
+          :class="{
+            'is-active': activeTab === 'irs',
+            'contains-active': spatialEffectActive,
+          }"
+          :aria-label="spatialEffectActive ? '当前正在使用空间音效' : undefined"
+          @click="selectTab('irs')"
+        >
+          <span>音效</span>
+          <span v-if="spatialEffectActive" class="sidebar-current-dot" aria-hidden="true"></span>
+        </button>
         <button
           type="button"
           class="sidebar-item"
@@ -919,7 +906,12 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
         <div v-if="activeTab === 'eq'" class="panel-content">
           <div class="panel-header">
             <span class="panel-title">自定义调节</span>
-            <Button variant="secondary" size="xs" :disabled="providerEqLocked" @click="resetGains">
+            <Button
+              variant="secondary"
+              size="compact"
+              :disabled="providerEqLocked"
+              @click="resetGains"
+            >
               重置
             </Button>
           </div>
@@ -985,55 +977,45 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
             :class="{ 'is-active': currentPlaybackEffectSelection.active }"
           >
             <div class="current-spatial-effect-copy">
-              <Tooltip
+              <button
+                v-tooltip="`定位到${currentPlaybackEffectSelection.location}`"
                 v-if="currentPlaybackEffectSelection.active"
-                :content="`定位到${currentPlaybackEffectSelection.location}`"
+                type="button"
+                class="current-effect-location"
+                :aria-label="`定位到${currentPlaybackEffectSelection.location}`"
+                @click="showCurrentSpatialEffect"
               >
-                <template #trigger>
-                  <button
-                    type="button"
-                    class="current-effect-location"
-                    :aria-label="`定位到${currentPlaybackEffectSelection.location}`"
-                    @click="showCurrentSpatialEffect"
-                  >
-                    <span>{{ currentPlaybackEffectSelection.name }}</span>
-                  </button>
-                </template>
-              </Tooltip>
+                <span>{{ currentPlaybackEffectSelection.name }}</span>
+              </button>
               <strong v-else>{{ currentPlaybackEffectSelection.name }}</strong>
               <small>{{ currentPlaybackEffectSelection.detail }}</small>
             </div>
             <div class="current-spatial-effect-actions">
-              <Tooltip
-                :content="
+              <button
+                v-tooltip="
                   currentPlaybackEffectSelection.active
                     ? '切换为原声；保留均衡器设置'
                     : '当前为原声'
                 "
+                type="button"
+                class="original-effect-button app-focus-ring-soft echo-button-sized echo-button-standard"
+                :class="[
+                  !currentPlaybackEffectSelection.active
+                    ? 'soft-accent-action'
+                    : 'soft-neutral-action',
+                  { 'is-active': !currentPlaybackEffectSelection.active },
+                ]"
+                :aria-pressed="!currentPlaybackEffectSelection.active"
+                :disabled="!currentPlaybackEffectSelection.active"
+                :aria-label="
+                  currentPlaybackEffectSelection.active
+                    ? '切换为原声；保留均衡器设置'
+                    : '当前为原声'
+                "
+                @click="resetImpulseResponse"
               >
-                <template #trigger>
-                  <button
-                    type="button"
-                    class="original-effect-button app-focus-ring-soft"
-                    :class="[
-                      !currentPlaybackEffectSelection.active
-                        ? 'soft-accent-action'
-                        : 'soft-neutral-action',
-                      { 'is-active': !currentPlaybackEffectSelection.active },
-                    ]"
-                    :aria-pressed="!currentPlaybackEffectSelection.active"
-                    :disabled="!currentPlaybackEffectSelection.active"
-                    :aria-label="
-                      currentPlaybackEffectSelection.active
-                        ? '切换为原声；保留均衡器设置'
-                        : '当前为原声'
-                    "
-                    @click="resetImpulseResponse"
-                  >
-                    <span>原声</span>
-                  </button>
-                </template>
-              </Tooltip>
+                <span>原声</span>
+              </button>
             </div>
           </div>
 
@@ -1068,6 +1050,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
           <div class="irs-library-nav">
             <CustomTabBar
               class="irs-library-tabs"
+              size="sm"
               :tabs="['引擎预设', '我的音效']"
               :model-value="activeImpulseResponseLibraryTab === 'engine' ? 0 : 1"
               aria-label="音效库"
@@ -1092,15 +1075,15 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
             v-model="activeMyEffectSource"
             class="my-effect-library"
           >
-            <TabsList class="my-effect-source-tabs" aria-label="我的音效分类">
+            <TabsList variant="equal" class="my-effect-source-tabs" aria-label="我的音效分类">
               <TabsTrigger
                 v-for="group in myEffectGroups"
                 :key="group.id"
                 :value="group.id"
                 class="my-effect-source-tab"
-                :class="{ 'contains-active': isMyEffectSourceActive(group.id) }"
+                :data-highlighted="isMyEffectSourceActive(group.id) || undefined"
               >
-                <span class="my-effect-source-label">
+                <span class="my-effect-source-label badge-label">
                   <span>{{ group.label }}</span>
                   <span
                     v-if="isMyEffectSourceActive(group.id)"
@@ -1108,7 +1091,14 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                     role="img"
                     :aria-label="`当前音效位于${group.label}`"
                   ></span>
-                  <small class="my-effect-source-count">{{ group.files.length }}</small>
+                  <Badge
+                    :count="group.files.length"
+                    :tone="
+                      activeMyEffectSource === group.id || isMyEffectSourceActive(group.id)
+                        ? 'accent'
+                        : 'neutral'
+                    "
+                  />
                 </span>
               </TabsTrigger>
             </TabsList>
@@ -1126,39 +1116,34 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                   <Tooltip
                     v-for="file in group.files"
                     :key="file.id"
-                    :content="
-                      impulseResponseSupport(file).reason ||
-                      getImpulseResponseDisplayName(file.name)
-                    "
+                    :content="getImpulseResponseDisplayName(file.name)"
+                    :description="impulseResponseSupport(file).reason"
+                    ><Button
+                      type="button"
+                      size="none"
+                      :variant="
+                        file.id === settingStore.selectedImpulseResponseId &&
+                        impulseResponseSelected
+                          ? 'soft-primary'
+                          : 'soft-secondary'
+                      "
+                      class="effect-preset-button irs-preset-item"
+                      :aria-pressed="
+                        file.id === settingStore.selectedImpulseResponseId &&
+                        impulseResponseSelected
+                      "
+                      :aria-label="
+                        impulseResponseSupport(file).reason ||
+                        getImpulseResponseDisplayName(file.name)
+                      "
+                      :disabled="impulseResponseSupport(file).status !== 'supported'"
+                      @click="selectImpulseResponse(file.id)"
+                    >
+                      <span class="effect-preset-label irs-preset-label" data-tooltip-label>
+                        {{ getImpulseResponseDisplayName(file.name) }}
+                      </span>
+                    </Button></Tooltip
                   >
-                    <template #trigger>
-                      <Button
-                        type="button"
-                        size="none"
-                        :variant="
-                          file.id === settingStore.selectedImpulseResponseId &&
-                          impulseResponseSelected
-                            ? 'soft-primary'
-                            : 'soft-secondary'
-                        "
-                        class="effect-preset-button irs-preset-item"
-                        :aria-pressed="
-                          file.id === settingStore.selectedImpulseResponseId &&
-                          impulseResponseSelected
-                        "
-                        :aria-label="
-                          impulseResponseSupport(file).reason ||
-                          getImpulseResponseDisplayName(file.name)
-                        "
-                        :disabled="impulseResponseSupport(file).status !== 'supported'"
-                        @click="selectImpulseResponse(file.id)"
-                      >
-                        <span class="effect-preset-label irs-preset-label">
-                          {{ getImpulseResponseDisplayName(file.name) }}
-                        </span>
-                      </Button>
-                    </template>
-                  </Tooltip>
                 </div>
                 <div v-else class="my-effect-empty">
                   <span>{{
@@ -1169,7 +1154,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                     <small>前往音效广场，找到喜欢的音效</small>
                     <button
                       type="button"
-                      class="soft-neutral-action"
+                      class="soft-neutral-action echo-button-sized echo-button-standard"
                       @click="openMyEffectPlaza(group.id)"
                     >
                       去音效广场
@@ -1209,6 +1194,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                   <span>输出设备</span>
                   <CustomTabBar
                     class="spatial-provider-mode-tabs"
+                    size="sm"
                     :tabs="['扬声器', '耳机']"
                     :model-value="activeProviderMode === 'speaker' ? 0 : 1"
                     role="radiogroup"
@@ -1231,17 +1217,14 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                           : '未声明'
                     }}
                   </span>
-                  <Tooltip
+                  <span
+                    v-tooltip="resource.extensions"
                     v-for="resource in providerResourceSummary"
                     :key="resource.kind"
-                    :content="resource.extensions"
+                    class="provider-capability"
                   >
-                    <template #trigger>
-                      <span class="provider-capability">
-                        {{ resource.kind }}
-                      </span>
-                    </template>
-                  </Tooltip>
+                    {{ resource.kind }}
+                  </span>
                 </div>
               </section>
 
@@ -1260,43 +1243,38 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                         !impulseResponseSelected && activeProviderPresetId === preset.id,
                     }"
                   >
-                    <Tooltip :content="providerPresetDescription(preset)">
-                      <template #trigger>
-                        <button
-                          type="button"
-                          class="provider-preset-button soft-selection-trigger"
-                          :aria-pressed="
-                            !impulseResponseSelected && activeProviderPresetId === preset.id
-                          "
-                          :aria-label="providerPresetDescription(preset)"
-                          @click="setProviderPreset(preset.id)"
-                        >
-                          <span class="provider-preset-label">{{ preset.label }}</span>
-                          <Tag v-if="preset.recommendedDevice === 'headphone'" tone="accent"
-                            >耳机</Tag
-                          >
-                        </button>
-                      </template>
-                    </Tooltip>
                     <Tooltip
-                      v-if="configurablePresetControls(providerManifest, preset.id).length"
-                      :content="`${preset.label}设置`"
-                    >
-                      <template #trigger>
-                        <button
-                          type="button"
-                          class="action-icon provider-preset-settings"
-                          :aria-label="`${preset.label}设置`"
-                          :aria-controls="providerSettingsPanelId"
-                          :aria-expanded="
-                            providerSettingsOpen && editingProviderPresetId === preset.id
-                          "
-                          @click.stop="openProviderSettings(preset.id, $event)"
+                      :content="preset.label"
+                      :description="providerPresetDescription(preset)"
+                      ><button
+                        type="button"
+                        class="provider-preset-button soft-selection-trigger"
+                        :aria-pressed="
+                          !impulseResponseSelected && activeProviderPresetId === preset.id
+                        "
+                        :aria-label="preset.label"
+                        @click="setProviderPreset(preset.id)"
+                      >
+                        <span class="provider-preset-label" data-tooltip-label>{{
+                          preset.label
+                        }}</span>
+                        <Tag v-if="preset.recommendedDevice === 'headphone'" tone="accent"
+                          >耳机</Tag
                         >
-                          <Icon :icon="iconSettings" width="15" height="15" aria-hidden="true" />
-                        </button>
-                      </template>
-                    </Tooltip>
+                      </button></Tooltip
+                    >
+                    <button
+                      v-tooltip="`${preset.label}设置`"
+                      v-if="configurablePresetControls(providerManifest, preset.id).length"
+                      type="button"
+                      class="action-icon provider-preset-settings echo-button-sized echo-button-icon"
+                      :aria-label="`${preset.label}设置`"
+                      :aria-controls="providerSettingsPanelId"
+                      :aria-expanded="providerSettingsOpen && editingProviderPresetId === preset.id"
+                      @click.stop="openProviderSettings(preset.id, $event)"
+                    >
+                      <Icon :icon="iconSettings" width="15" height="15" aria-hidden="true" />
+                    </button>
                   </div>
                 </div>
               </section>
@@ -1341,14 +1319,12 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                   </span>
                 </div>
                 <div class="installed-provider-actions">
-                  <Tooltip :content="provider.originalFileName">
-                    <template #trigger>
-                      <span>{{ provider.originalFileName }}</span>
-                    </template>
-                  </Tooltip>
+                  <Tooltip :content="provider.originalFileName"
+                    ><span>{{ provider.originalFileName }}</span></Tooltip
+                  >
                   <Button
                     variant="outline"
-                    size="xs"
+                    size="compact"
                     type="button"
                     :loading="activatingProviderId === provider.providerId"
                     :disabled="!!activatingProviderId"
@@ -1383,18 +1359,15 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
         @keydown.esc.stop.prevent="closeProviderSettings"
       >
         <div class="provider-settings-header">
-          <Tooltip content="返回引擎预设">
-            <template #trigger>
-              <button
-                type="button"
-                class="action-icon provider-settings-back"
-                aria-label="返回引擎预设"
-                @click="closeProviderSettings"
-              >
-                <Icon :icon="iconArrowLeft" width="18" height="18" aria-hidden="true" />
-              </button>
-            </template>
-          </Tooltip>
+          <button
+            v-tooltip="'返回引擎预设'"
+            type="button"
+            class="action-icon provider-settings-back echo-button-sized echo-button-icon"
+            aria-label="返回引擎预设"
+            @click="closeProviderSettings"
+          >
+            <Icon :icon="iconArrowLeft" width="18" height="18" aria-hidden="true" />
+          </button>
           <div class="provider-settings-heading">
             <strong>{{ editingProviderPreset?.label || '音效' }}设置</strong>
             <small
@@ -1402,7 +1375,9 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
               {{ activeProviderMode === 'headphone' ? '耳机' : '扬声器' }}</small
             >
           </div>
-          <Button variant="secondary" size="xs" @click="resetProviderControls">恢复默认</Button>
+          <Button variant="secondary" size="compact" @click="resetProviderControls"
+            >恢复默认</Button
+          >
         </div>
         <Scrollbar class="panel-scroll provider-settings-scroll">
           <section class="provider-settings-panel">
@@ -1482,6 +1457,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
                 </div>
                 <Select
                   v-else-if="control.type === 'select'"
+                  size="small"
                   :model-value="JSON.stringify(providerControlValue(control))"
                   :options="providerSelectOptions(control)"
                   :disabled="providerControlDisabled(control)"
@@ -1531,9 +1507,9 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
   padding: 12px 10px;
 }
 .provider-settings-back {
+  --button-height: var(--control-height-small);
   display: inline-flex;
-  flex: 0 0 28px;
-  height: 28px;
+  flex: 0 0 var(--button-height);
   align-items: center;
   justify-content: center;
   border: 0;
@@ -1572,7 +1548,7 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 }
 .effect-popover.echo-popover-content {
   width: min(540px, calc(100vw - 24px));
-  height: min(460px, calc(100vh - 100px));
+  height: min(460px, calc(100dvh - 24px), var(--reka-popover-content-available-height, 460px));
   padding: 0;
   overflow: visible;
   border-color: var(--border-subtle);
@@ -1996,14 +1972,14 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 }
 
 .original-effect-button {
+  --button-height: 26px;
+  --button-padding-x: 10px;
   position: relative;
   display: inline-flex;
   flex: 0 0 auto;
-  height: 26px;
   align-items: center;
   justify-content: center;
   min-width: 46px;
-  padding: 0 10px;
   border-radius: var(--radius-control);
   font-size: 10px;
   font-weight: 700;
@@ -2016,11 +1992,11 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 }
 
 .original-effect-button.is-active::after {
+  height: 4px;
   position: absolute;
   top: 3px;
   right: 3px;
   width: 4px;
-  height: 4px;
   border-radius: 50%;
   background: var(--color-primary);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 14%, transparent);
@@ -2185,75 +2161,15 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 }
 
 .my-effect-source-tabs {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  flex: 0 0 auto;
-  gap: 4px;
+  --underline-tab-height: 34px;
   margin: 0 10px 3px;
-  border-bottom: 1px solid var(--control-border);
-}
-
-.my-effect-source-tab {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  min-width: 0;
-  height: 34px;
-  padding: 0 2px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.my-effect-source-tab:hover,
-.my-effect-source-tab[data-state='active'] {
-  color: var(--color-primary-text);
-}
-
-.my-effect-source-tab.contains-active {
-  color: var(--color-primary-text);
-}
-
-.my-effect-source-tab[data-state='active'] {
-  border-bottom-color: var(--color-primary);
 }
 
 .my-effect-source-label {
-  position: relative;
   display: inline-flex;
   min-width: 0;
   align-items: center;
   gap: 6px;
-}
-
-.my-effect-source-count {
-  position: absolute;
-  top: -7px;
-  left: calc(100% + 2px);
-  display: inline-flex;
-  min-width: 13px;
-  height: 13px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 3px;
-  border-radius: 9999px;
-  background: var(--control-muted-bg);
-  color: var(--color-text-secondary);
-  font-size: 8px;
-  font-weight: 600;
-  line-height: 1;
-}
-
-.my-effect-source-tab[data-state='active'] .my-effect-source-count,
-.my-effect-source-tab.contains-active .my-effect-source-count {
-  background: color-mix(in srgb, var(--color-primary) 10%, var(--color-bg-elevated));
-  color: var(--color-primary-text);
 }
 
 .my-effect-source-current,
@@ -2266,7 +2182,6 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 14%, transparent);
 }
 
-.my-effect-source-tab:focus-visible,
 .my-effect-empty button:focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: -2px;
@@ -2291,8 +2206,9 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 }
 
 .my-effect-empty button {
+  --button-height: var(--control-height-small);
+  --button-padding-x: 10px;
   margin-top: 3px;
-  padding: 5px 10px;
   border-radius: var(--radius-control);
   font-size: 11px;
   cursor: pointer;
@@ -2422,10 +2338,9 @@ const openMyEffectPlaza = (source: MyEffectSource) => {
 }
 
 .provider-preset-settings {
+  --button-height: var(--control-height-small);
   display: inline-flex;
-  flex: 0 0 28px;
-  width: 28px;
-  height: 28px;
+  flex: 0 0 var(--button-height);
   margin-right: 4px;
   align-items: center;
   justify-content: center;

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { OpeningLyricPlayer } from './amll/OpeningLyricPlayer';
+import type { LyricLineMouseEvent } from '@applemusic-like-lyrics/core';
 import '@applemusic-like-lyrics/core/style.css';
 import { useLyricStore } from '@/stores/lyric';
 import { usePlayerStore } from '@/stores/player';
@@ -12,12 +13,16 @@ import { isLyricLineFiltered } from '@/utils/lyricFilter';
 import { useLyricSkin } from './composables/useLyricSkin';
 import {
   AMLL_TEXT_COLOR_FALLBACK,
+  AMLL_TEXT_COLOR_FALLBACK_LIGHT,
   HOST_SKIN_KEYS,
   LYRIC_SKIN_AMLL_DEFAULTS,
   resolveLyricSkinColor,
 } from './skins/config';
+import { useLyricPageIsDark } from './composables/useLyricAppearance';
 import { buildAmllLyricLines } from './amll/convertLyrics';
+import { buildAmllHostStyle } from './amll/hostStyle';
 import { afterPaint } from '@/utils/afterPaint';
+import LyricScroller from './LyricScroller.vue';
 
 const lyricStore = useLyricStore();
 const playerStore = usePlayerStore();
@@ -57,36 +62,49 @@ const timeline = createLyricTimeline();
 // 帧率与时间轴节流配置：
 // - AMLL 的 setCurrentTime 会遍历全部歌词组（O(n)）并分配多个 Set，逐帧调用
 //   在高刷屏（120/144Hz）上会造成显著的 CPU 与 GC 压力。
-// - update() 驱动弹簧动画，需要保持 60fps 流畅度；setCurrentTime 仅更新时间线
-//   与热行检测，节流到 ~30fps 即可（行切换延迟 ≤33ms，人眼不可感知）。
-const TARGET_FPS = 60;
-const FRAME_INTERVAL = 1000 / TARGET_FPS;
+// - update() 默认上限 60fps；开启高刷新率动画后跟随显示器刷新。
+//   限帧按累计截止时间调度，保留时间余量，避免高刷屏意外降帧。
+//   setCurrentTime 独立节流到 ~30fps，避免高刷屏放大时间轴计算开销。
+const FRAME_INTERVAL = 1000 / 60;
 const SET_TIME_INTERVAL = 1000 / 30; // setCurrentTime 节流到 ~30fps
 const OVERSCAN_PX = 200; // 视口上下预渲染距离，默认 300 偏大
 
 let rafId: number | null = null;
-let lastFrameTime = 0;
+let lastFrameTime: number | null = null;
+let nextFrameTime: number | null = null;
 let lastSetTimeAt = 0;
 let settleUntil = 0;
 let lastAppliedTimeMs = Number.NaN;
 let openingOverlay: HTMLElement | null = null;
 let openingLayoutPending = true;
 let openingFrames = 0;
+let hostResizeObserver: ResizeObserver | null = null;
 let cancelInitialization: (() => void) | undefined;
 
 const rafLoop = (timestamp: number) => {
   rafId = null;
   if (document.hidden) {
-    lastFrameTime = 0;
+    lastFrameTime = null;
+    nextFrameTime = null;
     return;
   }
 
-  // 帧率上限：高刷屏跳过多余帧，dt 按真实间隔累计，弹簧动画不会丢步。
-  const elapsed = lastFrameTime > 0 ? timestamp - lastFrameTime : FRAME_INTERVAL;
-  if (elapsed < FRAME_INTERVAL) {
+  const highRefreshRate = settings.value.highRefreshRate === true;
+  if (!highRefreshRate && nextFrameTime !== null && timestamp + 0.001 < nextFrameTime) {
     rafId = requestAnimationFrame(rafLoop);
     return;
   }
+  if (highRefreshRate) {
+    nextFrameTime = null;
+  } else {
+    const deadline = nextFrameTime ?? timestamp;
+    // 保留未用完的时间余量；长帧只推进截止时间，不突发补算多帧。
+    const intervals = Math.max(1, Math.floor((timestamp - deadline + 0.001) / FRAME_INTERVAL) + 1);
+    nextFrameTime = deadline + intervals * FRAME_INTERVAL;
+  }
+
+  // 使用实际更新时间差；首次/恢复时不累计隐藏期间的时间。
+  const elapsed = lastFrameTime === null ? 0 : timestamp - lastFrameTime;
 
   const dt = Math.min(elapsed, 50);
   lastFrameTime = timestamp;
@@ -110,7 +128,7 @@ const rafLoop = (timestamp: number) => {
       0,
     );
     // setCurrentTime 节流到 ~30fps：它会遍历全部歌词组（O(n)）并分配多个 Set，
-    // 逐帧调用在高刷屏上造成显著 CPU 与 GC 压力。update() 仍按 60fps 推进弹簧动画。
+    // 逐帧调用在高刷屏上造成显著 CPU 与 GC 压力。update() 按所选帧率推进动画。
     // 首次调用 lastSetTimeAt=0 会立即执行；seek/切歌时时间跳变最多延迟 ~33ms。
     if (
       Number.isFinite(timelineMs) &&
@@ -127,7 +145,8 @@ const rafLoop = (timestamp: number) => {
   if (playerStore.isPlaying || timestamp < settleUntil) {
     rafId = requestAnimationFrame(rafLoop);
   } else {
-    lastFrameTime = 0;
+    lastFrameTime = null;
+    nextFrameTime = null;
   }
 };
 
@@ -135,7 +154,8 @@ const requestFrame = () => {
   if (!playerRef.value || document.hidden) return;
   settleUntil = performance.now() + 1000;
   if (rafId !== null) return;
-  lastFrameTime = 0;
+  lastFrameTime = null;
+  nextFrameTime = null;
   rafId = requestAnimationFrame(rafLoop);
 };
 
@@ -143,7 +163,8 @@ const handleVisibilityChange = () => {
   if (document.hidden) {
     if (rafId !== null) cancelAnimationFrame(rafId);
     rafId = null;
-    lastFrameTime = 0;
+    lastFrameTime = null;
+    nextFrameTime = null;
     playerRef.value?.pause();
   } else {
     if (playerStore.isPlaying) playerRef.value?.resume();
@@ -151,10 +172,41 @@ const handleVisibilityChange = () => {
   }
 };
 
+// 窗口尺寸是歌词字号（vw/vh）与窄视口阈值的输入；
+// 容器被 max-width 限制时宿主尺寸可能不变，仍需跟随窗口推帧刷新布局。
+const handleWindowResize = () => requestFrame();
+
+const handleLineClick = (event: Event) => {
+  const lineEvent = event as LyricLineMouseEvent;
+  // Core forwards native click detail, so the second click identifies a double-click
+  // without timers or depending on its internal lyric DOM/class names.
+  if (lineEvent.button !== 0 || lineEvent.detail !== 2) return;
+  const line = lineEvent.line.getLine();
+  // Core advances the display start for its entrance animation; word timing
+  // retains the actual singing position, including the whole-line fallback.
+  const timeMs = line.words[0]?.startTime ?? line.startTime;
+  if (!Number.isFinite(timeMs)) return;
+  lineEvent.preventDefault();
+  lineEvent.stopPropagation();
+  playerStore.seek(timeMs / 1000);
+  if (!playerStore.isPlaying) playerStore.togglePlay();
+  const player = playerRef.value;
+  player?.resetScroll();
+  const timelineMs = timeline.getTimelineMs(
+    { clock: playerStore.playbackClock },
+    lyricStore.currentTimeOffset,
+    0,
+  );
+  player?.setCurrentTime(timelineMs, true);
+  lastAppliedTimeMs = timelineMs;
+  requestFrame();
+};
+
 const initializePlayer = () => {
   const host = playerAreaRef.value;
   if (!host?.isConnected) return;
   const player = new OpeningLyricPlayer();
+  player.addEventListener('line-click', handleLineClick);
   host.appendChild(player.getElement());
   player.initializeViewport();
   // 缩减视口外预渲染行数，减少每帧需要更新样式的 DOM 元素数量。
@@ -181,7 +233,12 @@ const initializePlayer = () => {
   else player.pause();
   playerRef.value = player;
   document.addEventListener('visibilitychange', handleVisibilityChange);
-  lastFrameTime = performance.now();
+  // 暂停时没有常驻 rAF，而引擎内部的 ResizeObserver 只会把新布局写入弹簧目标，
+  // 不推帧就不会应用到 DOM，导致暂停状态调整窗口后歌词间距 / 缩放停留在旧值。
+  // 这里监听宿主尺寸变化唤醒一帧收敛窗口，弹簧到位后循环自行停止。
+  hostResizeObserver = new ResizeObserver(() => requestFrame());
+  hostResizeObserver.observe(host);
+  window.addEventListener('resize', handleWindowResize);
   requestFrame();
 };
 
@@ -199,10 +256,14 @@ onMounted(() => {
 onUnmounted(() => {
   cancelInitialization?.();
   document.removeEventListener('visibilitychange', handleVisibilityChange);
+  window.removeEventListener('resize', handleWindowResize);
+  hostResizeObserver?.disconnect();
+  hostResizeObserver = null;
   if (rafId !== null) cancelAnimationFrame(rafId);
   rafId = null;
   const player = playerRef.value;
   if (player) {
+    player.removeEventListener('line-click', handleLineClick);
     player.dispose();
   }
   playerRef.value = null;
@@ -271,13 +332,24 @@ watch(
   },
 );
 
+const lyricIsDark = useLyricPageIsDark();
 const resolvedTextColor = computed(() =>
-  resolveLyricSkinColor(settings.value.textColor, AMLL_TEXT_COLOR_FALLBACK),
+  resolveLyricSkinColor(
+    settings.value.textColor,
+    lyricIsDark.value ? AMLL_TEXT_COLOR_FALLBACK : AMLL_TEXT_COLOR_FALLBACK_LIGHT,
+  ),
 );
-// 歌词颜色作用于 AMLL 内部 CSS 变量（--amll-lp-color），直接挂在宿主容器上继承
-const playerAreaStyle = computed(() =>
-  settings.value.textColor ? { '--amll-lp-color': resolvedTextColor.value } : undefined,
-);
+// 歌词字体继承与颜色 CSS 变量的组装规则见 amll/hostStyle.ts。
+// 深色档保持 core 白字默认（未配置时不下发变量）；浅色档必须显式下发深色文字，
+// 并下发深色 hover 高亮（core 默认白色 6% hover 在浅底不可见）。
+const playerAreaStyle = computed(() => ({
+  ...buildAmllHostStyle(
+    settingStore.buildLyricFontFamily(),
+    settings.value.textColor || (lyricIsDark.value ? '' : AMLL_TEXT_COLOR_FALLBACK_LIGHT),
+    resolvedTextColor.value,
+  ),
+  ...(lyricIsDark.value ? {} : { '--amll-lp-hover-bg-color': 'rgba(0, 0, 0, 0.06)' }),
+}));
 </script>
 
 <template>
@@ -303,7 +375,14 @@ const playerAreaStyle = computed(() =>
     </section>
 
     <!-- 右侧：AMLL 歌词引擎 -->
-    <section ref="playerAreaRef" class="amll-player-area" :style="playerAreaStyle"></section>
+    <section class="amll-player-area" :style="playerAreaStyle">
+      <div
+        v-show="lyricStore.displayLines.length > 0"
+        ref="playerAreaRef"
+        class="amll-engine-host"
+      ></div>
+      <LyricScroller v-if="lyricStore.displayLines.length === 0" />
+    </section>
   </div>
 </template>
 
@@ -377,6 +456,14 @@ const playerAreaStyle = computed(() =>
   min-width: 0;
   min-height: 0;
   position: relative;
+}
+
+.amll-engine-host {
+  width: 100%;
+  height: 100%;
+  /* core 歌词用 mix-blend-mode: plus-lighter，锁定混合作用域在引擎内部，
+   * 避免宿主堆叠上下文变化时浅色档歌词被整体加亮而消失 */
+  isolation: isolate;
 }
 
 @media (max-width: 768px) {

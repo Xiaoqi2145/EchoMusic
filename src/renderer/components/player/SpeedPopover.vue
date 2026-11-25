@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { SliderRoot, SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
+import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
+import SliderRoot from '@/components/ui/SliderRoot.vue';
 import Popover from '@/components/ui/Popover.vue';
 import Button from '@/components/ui/Button.vue';
 import { iconSpeedometer } from '@/icons';
@@ -18,14 +19,12 @@ interface Props {
   variant?: 'lyric' | 'bar';
   side?: 'top' | 'bottom';
   open?: boolean;
-  showArrow?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   variant: 'bar',
   side: 'top',
   open: undefined,
-  showArrow: true,
 });
 const emit = defineEmits<{ 'update:open': [open: boolean] }>();
 const internalOpen = ref(false);
@@ -40,12 +39,12 @@ const popoverOpen = computed({
 
 <template>
   <Popover
-    :trigger="props.open === undefined ? 'hover' : 'click'"
+    :show-arrow="false"
+    trigger="click"
     :open="popoverOpen"
     :side="props.side"
     align="center"
     :side-offset="8"
-    :show-arrow="props.showArrow"
     content-class="speed-popover"
     @update:open="popoverOpen = $event"
   >
@@ -56,6 +55,7 @@ const popoverOpen = computed({
         type="button"
         class="playback-action p-2 transition-all hover:scale-110 active:scale-90"
         :class="{ 'is-active': player.playbackRate !== 1 }"
+        :tooltip="`倍速播放 · ${playbackRateDisplay}`"
         aria-label="倍速播放"
       >
         <Icon :icon="iconSpeedometer" width="20" height="20" />
@@ -66,12 +66,15 @@ const popoverOpen = computed({
       <div class="flex items-center justify-between">
         <span class="text-[11px] font-bold text-text-secondary">倍速播放</span>
         <Button
-          variant="soft-secondary"
-          size="none"
-          class="text-[13px] font-extrabold px-1.5 py-0.5 rounded-control"
+          variant="unstyled"
+          size="small"
+          class="speed-current-rate app-focus-ring-soft"
+          :aria-label="`当前倍速 ${playbackRateDisplay}，重置为 1.0x`"
           @click="resetPlaybackRate"
-          >{{ playbackRateDisplay }}</Button
         >
+          <span class="speed-current-value" aria-hidden="true">{{ playbackRateDisplay }}</span>
+          <span class="speed-current-reset" aria-hidden="true">重置</span>
+        </Button>
       </div>
       <div class="flex items-center gap-2">
         <span class="text-[10px] font-semibold text-text-secondary shrink-0">0.1</span>
@@ -123,6 +126,43 @@ const popoverOpen = computed({
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
+}
+
+.speed-current-rate {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  border-radius: var(--radius-detail);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+
+.speed-current-rate:hover,
+.speed-current-rate:focus-visible {
+  color: var(--color-primary-text);
+}
+
+.speed-current-rate span {
+  grid-area: 1 / 1;
+}
+
+.speed-current-reset {
+  visibility: hidden;
+}
+
+.speed-current-rate:hover .speed-current-value,
+.speed-current-rate:focus-visible .speed-current-value {
+  visibility: hidden;
+}
+
+.speed-current-rate:hover .speed-current-reset,
+.speed-current-rate:focus-visible .speed-current-reset {
+  visibility: visible;
 }
 
 @media (max-width: 380px) {

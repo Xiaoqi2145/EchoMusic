@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import Tooltip from '@/components/ui/Tooltip.vue';
-
+import { vTooltip } from '@/components/ui/tooltip';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ComponentPublicInstance } from 'vue';
 import { useVModel } from '@vueuse/core';
@@ -560,6 +559,8 @@ const handleSelectPlaylist = async (listId: string | number) => {
     const { successCount, failedCount } = await playlistStore.addSongsToPlaylist(
       listId,
       songsToAdd,
+      undefined,
+      { checkDuplicates: true },
     );
     if (successCount > 0 && failedCount === 0) {
       toastStore.actionCompleted(`已添加 ${successCount} 首到『${targetName}』`);
@@ -571,7 +572,12 @@ const handleSelectPlaylist = async (listId: string | number) => {
       showPlaylistDialog.value = false;
       return;
     }
-    toastStore.warning('所选歌曲已在目标歌单中');
+    if (failedCount === 0) {
+      toastStore.actionCompleted('所选歌曲已在目标歌单中');
+      showPlaylistDialog.value = false;
+    } else {
+      toastStore.actionFailed('添加到歌单');
+    }
   } catch {
     toastStore.actionFailed('添加到歌单');
   } finally {
@@ -699,32 +705,27 @@ onBeforeUnmount(() => {
         <div class="queue-title-block">
           <div class="queue-title-row">
             <span v-if="headerStatus" class="queue-status">{{ headerStatus }}</span>
-            <Tooltip :content="headerPresentation.title" overflow-only>
-              <template #trigger>
-                <div class="queue-title">
-                  {{ headerPresentation.title }}
-                </div>
-              </template>
-            </Tooltip>
+            <div
+              v-tooltip="{ content: headerPresentation.title, mode: 'overflow' }"
+              class="queue-title"
+            >
+              {{ headerPresentation.title }}
+            </div>
           </div>
-          <Tooltip
+          <div
+            v-tooltip="{ content: headerPresentation.subtitle, mode: 'overflow' }"
             v-if="headerPresentation.subtitle"
-            :content="headerPresentation.subtitle"
-            overflow-only
+            class="queue-title-subtitle"
           >
-            <template #trigger>
-              <div class="queue-title-subtitle">
-                {{ headerPresentation.subtitle }}
-              </div>
-            </template>
-          </Tooltip>
+            {{ headerPresentation.subtitle }}
+          </div>
         </div>
         <Button
           type="button"
           class="action-icon queue-icon-btn queue-close"
           variant="ghost"
-          size="xs"
-          tooltip="关闭"
+          size="icon"
+          aria-label="关闭"
           @click="open = false"
         >
           <Icon :icon="iconX" width="20" height="20" />
@@ -738,54 +739,48 @@ onBeforeUnmount(() => {
           role="group"
           aria-label="队列切换"
         >
-          <Tooltip content="上一队列">
-            <template #trigger>
-              <button
-                type="button"
-                class="action-icon queue-arrow-btn"
-                :disabled="previewIndex === 0"
-                aria-label="上一队列"
-                @click="handleSwitchQueueByDirection(-1)"
-              >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M19 12H5M12 19l-7-7 7-7" />
-                </svg>
-              </button>
-            </template>
-          </Tooltip>
-          <Tooltip content="下一队列">
-            <template #trigger>
-              <button
-                type="button"
-                class="action-icon queue-arrow-btn"
-                :disabled="previewIndex === queueOptions.length - 1"
-                aria-label="下一队列"
-                @click="handleSwitchQueueByDirection(1)"
-              >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M5 12h14M12 5l7 7-7 7" />
-                </svg>
-              </button>
-            </template>
-          </Tooltip>
+          <button
+            v-tooltip="'上一队列'"
+            type="button"
+            class="action-icon queue-arrow-btn echo-button-sized echo-button-icon"
+            :disabled="previewIndex === 0"
+            aria-label="上一队列"
+            @click="handleSwitchQueueByDirection(-1)"
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M19 12H5M12 19l-7-7 7-7" />
+            </svg>
+          </button>
+          <button
+            v-tooltip="'下一队列'"
+            type="button"
+            class="action-icon queue-arrow-btn echo-button-sized echo-button-icon"
+            :disabled="previewIndex === queueOptions.length - 1"
+            aria-label="下一队列"
+            @click="handleSwitchQueueByDirection(1)"
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M5 12h14M12 5l7 7-7 7" />
+            </svg>
+          </button>
         </div>
       </div>
       <div class="queue-actions">
@@ -793,7 +788,7 @@ onBeforeUnmount(() => {
           type="button"
           class="action-icon queue-icon-btn"
           variant="ghost"
-          size="xs"
+          size="icon"
           tooltip="回到顶部"
           @click="scrollPreviewToTop"
         >
@@ -803,7 +798,7 @@ onBeforeUnmount(() => {
           type="button"
           class="action-icon queue-icon-btn"
           variant="ghost"
-          size="xs"
+          size="icon"
           tooltip="定位当前歌曲"
           @click="scrollToCurrent(false)"
         >
@@ -813,7 +808,7 @@ onBeforeUnmount(() => {
           type="button"
           class="action-icon queue-icon-btn"
           variant="ghost"
-          size="xs"
+          size="icon"
           :tooltip="isAddingToPlaylist ? '添加中...' : '添加到'"
           :disabled="!canAddPreviewQueue || isAddingToPlaylist"
           @click="handleAddToPlaylist"
@@ -825,7 +820,7 @@ onBeforeUnmount(() => {
           type="button"
           class="action-icon queue-icon-btn"
           variant="ghost"
-          size="xs"
+          size="icon"
           :tooltip="
             isMyQueue
               ? '清空我的队列'
@@ -888,7 +883,7 @@ onBeforeUnmount(() => {
               type="button"
               class="queue-inline-resume"
               variant="soft-primary"
-              size="xs"
+              size="default"
               :tooltip="`继续播放 ${resolveResumeTrack(queue)?.title || '这首歌'}`"
               @click="handleResumePreviewQueue(resolveResumeTrack(queue))"
             >
@@ -920,10 +915,13 @@ onBeforeUnmount(() => {
   <AddToPlaylistDialog
     v-model:open="showPlaylistDialog"
     :playlists="createdPlaylists"
+    :songs="previewQueue?.songs ?? []"
+    reversePlaylistSongs
     :loading="isPlaylistLoading"
     :disabled="isAddingToPlaylist"
     :showPlaybackQueues="false"
-    @selectPlaylist="handleSelectPlaylist"
+    @update:busy="isAddingToPlaylist = $event"
+    :addPlaylist="handleSelectPlaylist"
   />
 </template>
 
@@ -1091,8 +1089,6 @@ onBeforeUnmount(() => {
 }
 
 .queue-arrow-btn {
-  width: 24px;
-  height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1122,10 +1118,6 @@ onBeforeUnmount(() => {
 }
 
 .queue-icon-btn {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  padding: 0;
   border-radius: var(--radius-control);
   color: var(--icon-main);
 }
@@ -1141,9 +1133,6 @@ onBeforeUnmount(() => {
     gap: 2px;
   }
   .queue-icon-btn {
-    width: 32px;
-    height: 32px;
-    min-width: 32px;
   }
 }
 
@@ -1202,14 +1191,12 @@ onBeforeUnmount(() => {
 
 .queue-inline-resume {
   max-width: min(70%, 220px);
-  height: 28px;
   min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   justify-content: center;
   border-radius: var(--radius-control);
-  padding: 0 10px;
   font-size: 12px;
 }
 
@@ -1351,7 +1338,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   color: var(--color-text-secondary);
-  background: color-mix(in srgb, var(--color-text-main) 5%, transparent);
+  background: transparent;
   opacity: 0;
   pointer-events: none;
   transition: all 0.2s ease;
@@ -1365,7 +1352,7 @@ onBeforeUnmount(() => {
 
 .queue-remove:hover {
   color: var(--state-danger);
-  background: color-mix(in srgb, var(--state-danger) 12%, transparent);
+  background: transparent;
 }
 
 .queue-empty-container {

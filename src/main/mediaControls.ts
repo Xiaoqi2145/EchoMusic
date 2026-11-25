@@ -2,12 +2,14 @@ import { ipcMain } from 'electron';
 import type { BrowserWindow } from 'electron';
 import { app } from 'electron';
 import { createRequire } from 'node:module';
+import { readFile } from 'node:fs/promises';
 import path from 'path';
 import { isAbortError } from '../shared/abortError';
 import log from './logger';
 import { registerNativeLogHandler } from './native/logging';
 import { setTaskbarCover } from './taskbarThumbnail';
 import { networkFetch } from './networkPolicy';
+import { getEmbeddedCoverCache } from './player/embeddedMetadata';
 
 // native addon 类型（与自动生成的 index.d.ts 对齐）
 interface NativeMediaControls {
@@ -17,7 +19,7 @@ interface NativeMediaControls {
     title: string;
     artist: string;
     album: string;
-    coverData?: number[];
+    coverData?: Buffer;
     durationMs?: number;
   }): Promise<void>;
   updatePlayState(payload: { status: string; playbackRate: number }): void;
@@ -111,8 +113,11 @@ function loadNativeModule(): NativeMediaControls | null {
 /** 下载图片为 Buffer */
 async function downloadCoverImage(url: string, signal?: AbortSignal): Promise<Buffer | null> {
   if (!url) return null;
-
   try {
+    if (url.startsWith('echo-player-cover:')) {
+      const image = await getEmbeddedCoverCache().resolve(url);
+      return image ? await readFile(image.filePath, { signal }) : null;
+    }
     const controller = new AbortController();
     let timeout: NodeJS.Timeout | null = setTimeout(() => controller.abort(), 5000);
     const abortDownload = () => controller.abort();
@@ -127,7 +132,10 @@ async function downloadCoverImage(url: string, signal?: AbortSignal): Promise<Bu
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          Accept: 'image/jpeg,image/png,image/webp,*/*;q=0.8',
+          // 刻意不声明 image/webp：CDN 会按 Accept 协商格式，声明了就回 WebP，
+          // 而 Electron nativeImage 在 Windows 上解不了 WebP（走 GDI+/WIC），
+          // 结果任务栏封面预览只能退回应用图标。不要把 webp 加回来。
+          Accept: 'image/jpeg,image/png,*/*;q=0.8',
           Referer: 'https://www.kugou.com/',
         },
       });
@@ -258,20 +266,18 @@ export function initMediaControls(getMainWindow: () => BrowserWindow | null): vo
         return;
       }
 
-      // 任务栏 DWM 缩略图需要及时响应系统请求，不能被 SMTC 的异步元数据更新挡住。
-      // 仅在有可用封面时才更新为真实封面；切歌瞬间若新封面尚未就绪，
-      // 保留上一张封面，避免 DWM 回退到实时窗口捕获而显示黑窗。
-      // 无真实封面时传 null，由 taskbarThumbnail 内部兜底封面机制负责回退。
-      setTaskbarCover(coverData);
+      // DWM 的有界位图缓存先更新，避免被 SMTC 的异步元数据更新挡住。
+      // 无封面时显示本地图标，不能继续沿用上一首歌的封面。
+      setTaskbarCover(coverData, payload.coverUrl ?? '');
 
       try {
-        // native addon 期望 coverData 为 number[]（NAPI-RS 的 Vec<u8> 映射）
-        // 异步：封面解码/重编码在工作线程执行，不阻塞主进程
+        // N-API holds the Buffer until its worker finishes. Do not expand image
+        // bytes into a JS number[] or copy them into a native Vec on main.
         await controls.updateMetadata({
           title: payload.title,
           artist: payload.artist,
           album: payload.album,
-          coverData: coverData ? Array.from(coverData) : undefined,
+          coverData: coverData ?? undefined,
           durationMs: payload.durationMs,
         });
       } catch (err) {

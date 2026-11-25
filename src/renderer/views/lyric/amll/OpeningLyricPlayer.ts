@@ -19,6 +19,27 @@ export class OpeningLyricPlayer extends LyricPlayer {
   private showRomanization = true;
   private secondaryLayoutIndex: number | undefined;
 
+  protected override buildLyricGroups(): void {
+    super.buildLyricGroups();
+    for (const group of this.currentLyricGroups) {
+      const show = group.show.bind(group);
+      group.show = () => {
+        if (!group.element.parentElement) {
+          // Core inserts the group, then builds/measures its words before
+          // committing wrapper styles. Those reads flush the initial position
+          // (or a stale culled position), starting a CSS transition from there.
+          // Seed detached wrappers so their first layout is already aligned.
+          const style = group.element.style;
+          style.transform = `translateY(${group.posY.getCurrentPosition().toFixed(1)}px)`;
+          style.opacity = String(group.opacity);
+          const blur = Math.min(5, group.blur);
+          style.filter = blur > 0.01 ? `blur(${blur.toFixed(2)}px)` : 'none';
+        }
+        show();
+      };
+    }
+  }
+
   setSecondaryVisibility(translation: boolean, romanization: boolean) {
     if (translation === this.showTranslation && romanization === this.showRomanization) return;
     this.showTranslation = translation;
@@ -28,7 +49,7 @@ export class OpeningLyricPlayer extends LyricPlayer {
       romanization ? 'flex' : 'none',
     );
     this.applySecondaryVisibility();
-    this.secondaryLayoutIndex = this.timelineState.scrollToIndex;
+    this.secondaryLayoutIndex = this.timelineController.getSnapshot().scrollToIndex;
   }
 
   private applySecondaryVisibility() {
@@ -54,31 +75,22 @@ export class OpeningLyricPlayer extends LyricPlayer {
     this.size[1] = element.clientHeight;
   }
 
-  override calcLayout(sync = false, force = false): Promise<void> {
+  override calcLayout(reason: Parameters<LyricPlayer['calcLayout']>[0]): void {
     // The base constructor may call this before the field initializer runs.
-    // AMLL's sync flag removes stagger delays; only force bypasses its springs.
     // Revealed/cull-entering lines can report their new heights across several
-    // ResizeObserver deliveries. Snap those sync layouts for the same hot line;
+    // ResizeObserver deliveries. Snap those resize layouts for the same hot line;
     // normal following and user scrolling still keep their springs.
     const secondaryLayout =
       this.secondaryLayoutIndex !== undefined &&
-      this.secondaryLayoutIndex === this.timelineState?.scrollToIndex;
+      this.secondaryLayoutIndex === this.timelineController?.getSnapshot().scrollToIndex;
     if (!secondaryLayout) this.secondaryLayoutIndex = undefined;
-    return super.calcLayout(
-      sync,
-      force || this.openingLayout !== false || (sync && secondaryLayout),
+    // 0.6 uses layout reasons. Continuous scrolling snaps positions without
+    // resetting the timeline, interlude or manual-scroll state.
+    super.calcLayout(
+      this.openingLayout !== false || (reason === 'resize' && secondaryLayout)
+        ? 'continuous-scroll'
+        : reason,
     );
-  }
-
-  override update(delta = 0): void {
-    // Core's next update tears down these groups. Query animations only when a
-    // mounted group leaves the viewport, never on every visible word/frame.
-    for (const group of this.currentLyricGroups) {
-      if (group.element.parentElement && !group.isInSight) {
-        releaseAnimations(group.element);
-      }
-    }
-    super.update(delta);
   }
 
   override setLyricLines(...args: Parameters<LyricPlayer['setLyricLines']>): void {

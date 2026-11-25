@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import Tooltip from '@/components/ui/Tooltip.vue';
+import { vTooltip } from '@/components/ui/tooltip';
+import { watchUserSession } from '@/utils/watchUserSession';
 
 defineOptions({ name: 'recognize-page' });
 
@@ -16,9 +18,8 @@ import {
 import { useRouter } from 'vue-router';
 import Button from '@/components/ui/Button.vue';
 import Cover from '@/components/ui/Cover.vue';
-import Dialog from '@/components/ui/Dialog.vue';
+import AddToPlaylistDialog from '@/components/music/AddToPlaylistDialog.vue';
 import Popover from '@/components/ui/Popover.vue';
-import Skeleton from '@/components/ui/Skeleton.vue';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import {
   iconMicrophone,
@@ -451,16 +452,7 @@ watch(
   },
   { flush: 'sync' },
 );
-watch(
-  [
-    () => userStore.accountRevision,
-    () => userStore.isLoggedIn,
-    () => userStore.info?.userid,
-    () => userStore.info?.token,
-  ],
-  closePlaylistDialog,
-  { flush: 'sync' },
-);
+watchUserSession(userStore, closePlaylistDialog, { flush: 'sync' });
 
 function deactivatePage() {
   active = false;
@@ -517,23 +509,20 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <Tooltip :content="`匹配度 ${distPercent(match.confidence)}`">
-                <template #trigger>
-                  <div
-                    class="rec-match-score"
-                    :aria-label="`匹配度 ${distPercent(match.confidence)}`"
-                    :style="{ '--score': match.confidence }"
-                  >
-                    <span class="rec-match-score-label">匹配度</span>
-                    <span class="rec-match-score-num">{{ distPercent(match.confidence) }}</span>
-                  </div>
-                </template>
-              </Tooltip>
+              <div
+                v-tooltip="`匹配度 ${distPercent(match.confidence)}`"
+                class="rec-match-score"
+                :aria-label="`匹配度 ${distPercent(match.confidence)}`"
+                :style="{ '--score': match.confidence }"
+              >
+                <span class="rec-match-score-label">匹配度</span>
+                <span class="rec-match-score-num">{{ distPercent(match.confidence) }}</span>
+              </div>
 
               <div class="rec-match-actions">
                 <Button
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   class="action-icon rec-circle-btn rec-circle-primary"
                   tooltip="播放"
                   @click="handlePlay(match.song)"
@@ -543,7 +532,7 @@ onBeforeUnmount(() => {
                 <Button
                   class="action-icon"
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   :class="[
                     'rec-circle-btn',
                     isFavorite(match.song) ? 'rec-circle-fav-active' : 'rec-circle-fav',
@@ -559,7 +548,7 @@ onBeforeUnmount(() => {
                 </Button>
                 <Button
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   class="action-icon rec-circle-btn rec-circle-ghost"
                   tooltip="添加到歌单"
                   @click="handleAddToPlaylist(match.song)"
@@ -568,7 +557,7 @@ onBeforeUnmount(() => {
                 </Button>
                 <Button
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   class="action-icon rec-circle-btn rec-circle-ghost"
                   tooltip="歌曲详情"
                   @click="goToDetail(match.song)"
@@ -582,7 +571,7 @@ onBeforeUnmount(() => {
           <div class="rec-retry-center">
             <Button
               variant="soft-secondary"
-              size="none"
+              size="default"
               class="rec-retry-btn"
               @click="resetAndRestart"
             >
@@ -648,11 +637,19 @@ onBeforeUnmount(() => {
               contentClass="rec-source-dropdown"
             >
               <template #trigger>
-                <button class="rec-source-toggle" :disabled="isActive">
-                  <Icon :icon="sourceIcon" width="14" height="14" />
-                  <span class="rec-source-toggle-label">{{ currentSourceLabel }}</span>
-                  <Icon :icon="iconChevronDown" width="12" height="12" class="rec-source-arrow" />
-                </button>
+                <Tooltip :content="currentSourceLabel"
+                  ><button class="rec-source-toggle" :disabled="isActive">
+                    <Icon :icon="sourceIcon" width="14" height="14" />
+                    <span class="rec-source-toggle-label" data-tooltip-label>
+                      {{ currentSourceLabel }}
+                    </span>
+                    <Icon
+                      :icon="iconChevronDown"
+                      width="12"
+                      height="12"
+                      class="rec-source-arrow"
+                    /></button
+                ></Tooltip>
               </template>
 
               <div class="rec-source-menu">
@@ -690,7 +687,7 @@ onBeforeUnmount(() => {
           <Button
             v-if="status === 'failed'"
             variant="secondary"
-            size="sm"
+            size="default"
             class="mt-4"
             @click="startRecording"
           >
@@ -701,40 +698,18 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 添加到歌单弹窗 -->
-    <Dialog
+    <AddToPlaylistDialog
       v-model:open="showPlaylistDialog"
       title="添加到歌单"
-      contentClass="max-w-[420px]"
-      showClose
-    >
-      <div class="flex flex-col gap-3">
-        <div v-if="isPlaylistLoading" class="rec-playlist-skeleton" aria-busy="true">
-          <div v-for="item in 4" :key="item" class="rec-playlist-item">
-            <Skeleton variant="text" width="54%" height="13px" />
-            <Skeleton variant="text" width="42px" height="11px" />
-          </div>
-        </div>
-        <div
-          v-else-if="selectablePlaylists.length === 0"
-          class="py-6 text-center text-text-secondary text-[12px]"
-        >
-          暂无可用歌单
-        </div>
-        <Button
-          v-for="entry in selectablePlaylists"
-          :key="entry.listid ?? entry.id"
-          type="button"
-          class="rec-playlist-item"
-          variant="ghost"
-          size="sm"
-          :disabled="isPlaylistLoading || isPlaylistSubmitting"
-          @click="handleSelectPlaylist(entry.listid ?? entry.id)"
-        >
-          <span class="text-[13px] font-semibold text-text-main truncate">{{ entry.name }}</span>
-          <span class="text-[11px] text-text-secondary">{{ entry.count ?? 0 }} 首</span>
-        </Button>
-      </div>
-    </Dialog>
+      :playlists="selectablePlaylists"
+      :songs="pendingSong ? [pendingSong] : []"
+      :loading="isPlaylistLoading"
+      :disabled="isPlaylistSubmitting"
+      :showPlaybackQueues="false"
+      :addPlaylist="handleSelectPlaylist"
+      @update:busy="isPlaylistSubmitting = $event"
+      @added="closePlaylistDialog"
+    />
   </PageScrollContainer>
 </template>
 
@@ -903,7 +878,7 @@ onBeforeUnmount(() => {
   gap: 5px;
   max-width: 220px;
   padding: 6px 14px;
-  border-radius: 999px;
+  border-radius: var(--radius-control);
   font-size: 12px;
   font-weight: 500;
   color: var(--color-text-secondary);
@@ -914,10 +889,15 @@ onBeforeUnmount(() => {
 }
 
 .rec-source-toggle-label {
+  min-width: 0;
+  max-width: 150px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 150px;
+}
+
+.rec-source-toggle :deep(svg) {
+  flex-shrink: 0;
 }
 
 .rec-source-toggle:hover:not(:disabled) {
@@ -946,13 +926,18 @@ onBeforeUnmount(() => {
 
 /* 音源选择下拉菜单 */
 :global(.rec-source-dropdown) {
-  width: 220px;
+  width: max-content;
+  max-width: min(480px, calc(100vw - 24px), var(--reka-popover-content-available-width, 100vw));
+  box-sizing: border-box;
 }
 
 .rec-source-menu {
   display: flex;
   flex-direction: column;
   padding: 4px;
+  max-height: calc(var(--reka-popover-content-available-height, 384px) - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .rec-source-menu-group-label {
@@ -969,7 +954,7 @@ onBeforeUnmount(() => {
   gap: 6px;
   width: 100%;
   padding: 7px 10px;
-  border-radius: var(--radius-popover);
+  border-radius: var(--radius-control);
   font-size: 12px;
   font-weight: 500;
   color: var(--color-text-secondary);
@@ -978,9 +963,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
   text-align: left;
   transition: all 0.15s ease;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .rec-source-menu-item:hover {
@@ -1000,7 +984,7 @@ onBeforeUnmount(() => {
 }
 
 .rec-source-menu-mic-list {
-  max-height: 160px;
+  max-height: 240px;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -1091,7 +1075,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   min-width: 76px;
   padding: 6px 9px;
-  border-radius: 999px;
+  border-radius: var(--radius-detail);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1158,8 +1142,6 @@ onBeforeUnmount(() => {
 }
 
 .rec-circle-btn {
-  width: 34px;
-  height: 34px;
   border-radius: var(--radius-control);
   display: flex;
   align-items: center;
@@ -1204,33 +1186,6 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--color-text-main) 12%, transparent);
 }
 
-.rec-playlist-item {
-  width: 100%;
-  padding: 8px 12px;
-  border-radius: var(--radius-item);
-  border: 1px solid var(--control-border);
-  background: var(--control-muted-bg);
-  text-align: left;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  color: var(--color-text-main);
-  transition:
-    color 0.2s ease,
-    border-color 0.2s ease;
-}
-
-.rec-playlist-item:hover {
-  border-color: var(--color-primary);
-  color: var(--color-primary-text);
-}
-
-.rec-playlist-skeleton {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
 .rec-retry-center {
   display: flex;
   justify-content: center;
@@ -1242,7 +1197,6 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 20px;
   border-radius: var(--radius-control);
   font-size: 13px;
   font-weight: 600;

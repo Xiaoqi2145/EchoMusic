@@ -1,11 +1,11 @@
-import { app, BrowserWindow, dialog, globalShortcut } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, type BaseWindow } from 'electron';
 import { initLogger, setDiagnosticStateListener } from './logger';
 import log from './logger';
 import { startEventLoopMonitor, stopEventLoopMonitor } from './eventLoopMonitor';
 import { initApiServer } from './server';
 import { registerIpcHandlers } from './ipc';
-import { createWindow, getMainWindow } from './window';
-import { restoreActiveWindowMode } from './window/modeController';
+import { createWindow, getMainWindow, requestMainWindowClose } from './window';
+import { restoreActiveWindowMode, showMainWindowMode } from './window/modeController';
 import { setActiveWindowMode } from './window/mode';
 import { createDockMenu, destroyTray, initTray, refreshTray } from './tray';
 import {
@@ -19,7 +19,7 @@ import { initOutputRuntime, shutdownOutputRuntime } from './outputs/outputRuntim
 import { registerAudioSpectrumIpc, unregisterAudioSpectrumIpc } from './audioSpectrum';
 import { initMediaControls, destroyMediaControls } from './mediaControls';
 import { destroyAudioCapture } from './audioCapture';
-import { cleanupMiniPlayer } from './miniPlayer';
+import { cleanupMiniPlayer, showMiniPlayerWindow } from './miniPlayer';
 import { initPowerMonitor } from './powerMonitor';
 import {
   clearPluginRuntimeSession,
@@ -126,9 +126,15 @@ if (!gotTheLock) {
     getMainWindow()?.webContents.send('app:open-settings');
   };
 
+  // ⌘W / Ctrl+W 与主窗口关闭按钮一致；其他窗口有各自的关闭入口
+  const closeWindowFromShortcut = (window: BaseWindow) => {
+    if (window === getMainWindow()) requestMainWindowClose();
+  };
+
   app.on('web-contents-created', (_event, contents) => {
     configureWebContentsShortcuts(contents, {
       openSettings: openSettingsFromNativeShell,
+      closeWindow: closeWindowFromShortcut,
     });
   });
 
@@ -146,12 +152,15 @@ if (!gotTheLock) {
     }
     configureApplicationMenu({
       openSettings: openSettingsFromNativeShell,
+      closeWindow: closeWindowFromShortcut,
     });
     await logMainMemory('ready:start');
 
     const trayContext = {
       getMainWindow,
       restoreWindow: restoreActiveWindowMode,
+      showMainWindow: showMainWindowMode,
+      showMiniPlayer: showMiniPlayerWindow,
       getDesktopLyricSnapshot,
       toggleDesktopLyricLock,
     };

@@ -8,12 +8,17 @@ import ColorPickerDialog from '@/components/ui/ColorPickerDialog.vue';
 import { useLyricSkin } from '../composables/useLyricSkin';
 import {
   AMLL_TEXT_COLOR_FALLBACK,
+  AMLL_TEXT_COLOR_FALLBACK_LIGHT,
   HOST_SKIN_KEYS,
   LYRIC_SKIN_AMLL_DEFAULTS,
   resolveLyricSkinColor,
   type LyricSkinConfigAmll,
 } from './config';
-import { LYRIC_COLOR_PRESETS, getLyricCoverDynamicOption } from '@/composables/useLyricColorPicker';
+import { useLyricPageIsDark } from '../composables/useLyricAppearance';
+import {
+  lyricColorPresetsFor,
+  getLyricCoverDynamicOption,
+} from '@/composables/useLyricColorPicker';
 
 const { settings, patch } = useLyricSkin<LyricSkinConfigAmll>(
   HOST_SKIN_KEYS.amll,
@@ -35,8 +40,12 @@ const patches = {
   wordFadeWidth: (value: number) => patch({ wordFadeWidth: clamp(value, 0.05, 1) }),
 };
 
+const lyricIsDark = useLyricPageIsDark();
+const amllTextFallback = computed(() =>
+  lyricIsDark.value ? AMLL_TEXT_COLOR_FALLBACK : AMLL_TEXT_COLOR_FALLBACK_LIGHT,
+);
 const effectiveTextColor = computed(() =>
-  resolveLyricSkinColor(settings.value.textColor, AMLL_TEXT_COLOR_FALLBACK),
+  resolveLyricSkinColor(settings.value.textColor, amllTextFallback.value),
 );
 const isTextColorOpen = ref(false);
 const openTextColor = () => {
@@ -51,6 +60,7 @@ const hasCustomSettings = computed(
   () =>
     settings.value.alignPosition !== LYRIC_SKIN_AMLL_DEFAULTS.alignPosition ||
     settings.value.enableSpring !== LYRIC_SKIN_AMLL_DEFAULTS.enableSpring ||
+    settings.value.highRefreshRate !== LYRIC_SKIN_AMLL_DEFAULTS.highRefreshRate ||
     settings.value.enableBlur !== LYRIC_SKIN_AMLL_DEFAULTS.enableBlur ||
     settings.value.enableScale !== LYRIC_SKIN_AMLL_DEFAULTS.enableScale ||
     settings.value.hidePassedLines !== LYRIC_SKIN_AMLL_DEFAULTS.hidePassedLines ||
@@ -103,6 +113,17 @@ const restoreDefaults = () => patch({ ...LYRIC_SKIN_AMLL_DEFAULTS });
       </div>
     </SkinSettingSection>
     <SkinSettingSection title="歌词动画">
+      <div class="setting-row">
+        <div class="setting-text">
+          <span class="setting-label">高刷新率动画</span>
+          <span class="setting-hint">跟随屏幕刷新率，可能增加性能开销；关闭时上限 60fps</span>
+        </div>
+        <Switch
+          :model-value="settings.highRefreshRate"
+          aria-label="高刷新率动画"
+          @update:model-value="(v: boolean) => patch({ highRefreshRate: v })"
+        />
+      </div>
       <div class="setting-row">
         <div class="setting-text">
           <span class="setting-label">弹簧动画</span
@@ -161,7 +182,11 @@ const restoreDefaults = () => patch({ ...LYRIC_SKIN_AMLL_DEFAULTS });
       </div>
     </SkinSettingSection>
     <div class="skin-settings-footer">
-      <Button variant="secondary" size="xs" :disabled="!hasCustomSettings" @click="restoreDefaults"
+      <Button
+        variant="secondary"
+        size="default"
+        :disabled="!hasCustomSettings"
+        @click="restoreDefaults"
         >恢复全部默认</Button
       >
     </div>
@@ -169,8 +194,8 @@ const restoreDefaults = () => patch({ ...LYRIC_SKIN_AMLL_DEFAULTS });
   <ColorPickerDialog
     :open="isTextColorOpen"
     title="选择歌词颜色"
-    :value="settings.textColor || AMLL_TEXT_COLOR_FALLBACK"
-    :presets="LYRIC_COLOR_PRESETS"
+    :value="settings.textColor || amllTextFallback"
+    :presets="lyricColorPresetsFor(lyricIsDark)"
     :dynamic-option="getLyricCoverDynamicOption()"
     @update:open="(open: boolean) => !open && (isTextColorOpen = false)"
     @confirm="applyTextColor"

@@ -10,8 +10,14 @@ import { usePlaylistStore } from '@/stores/playlist';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingStore } from '@/stores/setting';
 import Button from '@/components/ui/Button.vue';
-import { iconMessageCircle, iconHeart, iconHeartFilled, iconPlay, iconPause } from '@/icons';
-import MvIcon from '@/components/ui/MvIcon.vue';
+import {
+  iconMessageCircle,
+  iconHeart,
+  iconHeartFilled,
+  iconPlay,
+  iconPause,
+  iconBrandYoutube,
+} from '@/icons';
 import { playSongInContext, queueAndPlaySong, replaceQueueAndPlay } from '@/utils/playback';
 import { getSongDerivedState } from '@/utils/song';
 
@@ -85,9 +91,7 @@ const songAlbumAudioId = computed(
 );
 const songIsOriginal = computed(() => Boolean(songPayload.value.isOriginal));
 
-const derivedState = computed(() =>
-  getSongDerivedState(songPayload.value, settingStore.viperTapeQualityEnabled),
-);
+const derivedState = computed(() => getSongDerivedState(songPayload.value));
 // const isVip = computed(() => derivedState.value.isVip);
 // const isPaid = computed(() => derivedState.value.isPaid);
 // const isNoCopyright = computed(() => derivedState.value.isNoCopyright);
@@ -313,7 +317,7 @@ const handleFavorite = () => {
       <Button
         v-if="showCoverPlayButton"
         variant="unstyled"
-        size="none"
+        size="icon"
         class="action-icon song-cover-play"
         :class="{ 'is-loading': isCoverPlayPending, 'is-playing': isCoverPlaying }"
         :tooltip="coverPlayTitle"
@@ -380,17 +384,17 @@ const handleFavorite = () => {
       <Button
         v-if="hasMv"
         variant="unstyled"
-        size="none"
+        size="icon"
         type="button"
         class="action-icon song-action song-action-hover-only"
         tooltip="播放 MV"
         @click.stop="goToMvDetail"
       >
-        <MvIcon class="w-4 h-4" />
+        <Icon :icon="iconBrandYoutube" width="16" height="16" />
       </Button>
       <Button
         variant="unstyled"
-        size="none"
+        size="icon"
         type="button"
         class="action-icon song-action song-action-hover-only"
         tooltip="详情及评论"
@@ -400,7 +404,7 @@ const handleFavorite = () => {
       </Button>
       <Button
         variant="unstyled"
-        size="none"
+        size="icon"
         type="button"
         class="action-icon song-action song-action-favorite"
         :class="{ 'is-active': isFavorite }"
@@ -462,12 +466,11 @@ const handleFavorite = () => {
 }
 
 .song-cover-play {
+  --button-height: var(--control-height-small);
   position: absolute;
   inset: 0;
   z-index: 2;
   margin: auto;
-  width: 28px;
-  height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -593,7 +596,7 @@ const handleFavorite = () => {
   transition:
     opacity var(--motion-duration-fast) var(--motion-ease-standard),
     color var(--motion-duration-fast) var(--motion-ease-standard),
-    transform var(--motion-duration-fast) var(--motion-ease-standard);
+    scale var(--motion-duration-fast) var(--motion-ease-standard);
 }
 
 .song-card:hover .song-action-hover-only,
@@ -602,23 +605,31 @@ const handleFavorite = () => {
 }
 
 .song-action {
-  width: 28px;
-  height: 28px;
   border-radius: var(--radius-control);
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--text-secondary);
+  /* 按钮位于行网格 1fr 标题列之后，x 坐标非整数。hover 缩放会为按钮新建
+     合成层，层原点吸附到整数像素，与按小数位置绘制的内容相差约 1px，
+     表现为 hover 进入/退出时按钮「跳一下」。will-change 常驻预建层，
+     让缩放在既有层内完成，不再建层/销层。缩放实际走独立 scale 属性
+     （见下方 :hover 规则），故声明 will-change: scale 精确匹配，
+     避免大列表每行常驻无用的 transform 合成层。 */
+  will-change: scale;
   transition:
     background-color var(--motion-duration-fast) var(--motion-ease-standard),
     color var(--motion-duration-fast) var(--motion-ease-standard),
     opacity var(--motion-duration-fast) var(--motion-ease-standard),
-    transform var(--motion-duration-fast) var(--motion-ease-standard);
+    scale var(--motion-duration-fast) var(--motion-ease-standard);
 }
 
+/* 缩放走独立 scale 属性并显式 transform: none —— 与 playerBarActionStrip
+   的播放控制按钮同一套反馈写法，不进 transform 合成链。 */
 .song-action:hover {
   color: var(--color-primary-text);
-  transform: scale(1.12);
+  transform: none;
+  scale: 1.1;
 }
 
 .song-action.is-active {

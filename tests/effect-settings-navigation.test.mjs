@@ -7,8 +7,19 @@ import { compileScript, parse } from 'vue/compiler-sfc';
 import * as settings from '../src/shared/dspProviderSettings.ts';
 import * as audio from '../src/shared/audio.ts';
 import * as audioSupport from '../src/shared/audioEffectSupport.ts';
+import * as songQuality from '../src/renderer/utils/song.ts';
 
 // Exercise the actual SFC setup/watchers without Electron, DOM, or audio playback.
+const tooltipOwnership = { exports: {} };
+new Function(
+  'module',
+  'exports',
+  transformSync(readFileSync('src/renderer/components/ui/tooltipOwnership.ts', 'utf8'), {
+    loader: 'ts',
+    format: 'cjs',
+  }).code,
+)(tooltipOwnership, tooltipOwnership.exports);
+
 function setupComponent(t, file, props, imports = {}) {
   const source = readFileSync(new URL(file, import.meta.url), 'utf8');
   const { descriptor } = parse(source);
@@ -16,6 +27,7 @@ function setupComponent(t, file, props, imports = {}) {
   const { code } = transformSync(script.content, { loader: 'ts', format: 'cjs' });
   const module = { exports: {} };
   const modules = {
+    './tooltipOwnership': tooltipOwnership.exports,
     vue: {
       ...vue,
       useId: () => 'settings-panel',
@@ -47,6 +59,49 @@ function setupComponent(t, file, props, imports = {}) {
   );
   return { api, events, descriptor };
 }
+
+test('playback settings hide viper choices while preserving their saved preference', (t) => {
+  const constants = { exports: {} };
+  const source = readFileSync(
+    new URL('../src/renderer/views/settings/constants.ts', import.meta.url),
+    'utf8',
+  );
+  new Function(
+    'require',
+    'module',
+    'exports',
+    transformSync(source, { loader: 'ts', format: 'cjs' }).code,
+  )(() => ({}), constants, constants.exports);
+  const settingStore = vue.reactive({
+    defaultAudioQuality: 'viper_tape',
+    viperQualityEnabled: true,
+    impulseResponseFiles: [],
+  });
+  const { api } = setupComponent(
+    t,
+    '../src/renderer/views/settings/components/PlaybackSettingsSection.vue',
+    {},
+    {
+      pinia: { storeToRefs: () => ({}) },
+      '@/stores/setting': { useSettingStore: () => settingStore },
+      '@/stores/player': { usePlayerStore: () => ({}) },
+      '@/stores/toast': { useToastStore: () => ({}) },
+      '@/utils/song': songQuality,
+      '../constants': constants.exports,
+    },
+  );
+  assert.equal(api.availableAudioQualityOptions.value.length, 7);
+  settingStore.viperQualityEnabled = false;
+  assert.deepEqual(
+    api.availableAudioQualityOptions.value.map((option) => option.value),
+    ['128', '320', 'flac', 'high'],
+  );
+  assert.equal(api.defaultAudioQuality.value, 'high');
+  assert.equal(settingStore.defaultAudioQuality, 'viper_tape');
+  settingStore.viperQualityEnabled = true;
+  assert.equal(api.defaultAudioQuality.value, 'viper_tape');
+  assert.equal(api.availableAudioQualityOptions.value.length, 7);
+});
 
 test('provider presets stay selectable after playback format is known', () => {
   const source = readFileSync(
@@ -357,13 +412,8 @@ test('the current spatial effect is locatable without locking manual tab browsin
   assert.match(descriptor.template.content, /class="my-effect-source-current"/);
   assert.match(
     descriptor.template.content,
-    /group\.label[\s\S]*class="my-effect-source-current"[\s\S]*class="my-effect-source-count"/,
+    /group\.label[\s\S]*class="my-effect-source-current"[\s\S]*<Badge[\s\S]*:count="group\.files\.length"/,
   );
-  assert.match(
-    descriptor.styles[0].content,
-    /\.my-effect-source-count\s*{[\s\S]*position:\s*absolute;[\s\S]*top:\s*-7px;[\s\S]*left:\s*calc\(100% \+ 2px\);/,
-  );
-  assert.match(descriptor.styles[0].content, /\.my-effect-source-label\s*{[\s\S]*gap:\s*6px;/);
   assert.doesNotMatch(descriptor.template.content, />\s*使用中\s*</);
 });
 
@@ -657,7 +707,7 @@ test('settings remain inside the effect popover; back does not close or reapply 
   }
   assert.ok(ancestorsOfPanel(descriptor.template.ast).includes('Popover'));
   assert.match(descriptor.template.content, /preset\.recommendedDevice === 'headphone'/);
-  assert.match(descriptor.template.content, />耳机<\/small/);
+  assert.match(descriptor.template.content, />\s*耳机<\/Tag/);
 
   let focusCount = 0;
   const event = { currentTarget: { focus: () => focusCount++ } };

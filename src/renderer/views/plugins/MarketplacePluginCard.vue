@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import Tooltip from '@/components/ui/Tooltip.vue';
+import { vTooltip } from '@/components/ui/tooltip';
 import { computed } from 'vue';
 import PluginCardOrigin from './PluginCardOrigin.vue';
 import { getPluginSourceName } from '../../../shared/pluginSource';
-import Tooltip from '@/components/ui/Tooltip.vue';
 
 import { Icon } from '@iconify/vue';
 import Button from '@/components/ui/Button.vue';
@@ -17,6 +18,7 @@ import {
   iconTriangleAlert,
 } from '@/icons';
 import type { PluginMarketplacePlugin } from '../../../shared/plugins';
+import { PLUGIN_PLATFORMS } from '../../../shared/plugins';
 
 const props = defineProps<{
   plugin: PluginMarketplacePlugin;
@@ -35,6 +37,13 @@ const props = defineProps<{
 }>();
 
 const displayTags = computed(() => [...new Set([...props.plugin.tags, ...props.featureTags])]);
+
+// 仅在声明了部分平台时展示平台标签；未声明或全平台支持时无需提示
+const platformTag = computed(() => {
+  const platforms = props.plugin.compatibility.platforms ?? [];
+  if (!platforms.length || platforms.length >= PLUGIN_PLATFORMS.length) return '';
+  return `仅 ${props.plugin.compatibility.platformLabel}`;
+});
 
 const versionLabel = computed(() => {
   const plugin = props.plugin;
@@ -90,47 +99,43 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
       </div>
 
       <div class="plugin-card-header">
-        <Tooltip :content="plugin.name" overflow-only>
-          <template #trigger>
-            <h3 class="plugin-card-name">{{ plugin.name }}</h3>
-          </template>
-        </Tooltip>
-        <Tooltip
-          v-if="plugin.updateAvailable || !plugin.compatibility.compatible"
-          :content="statusTitle"
+        <Tooltip :content="plugin.name"
+          ><h3 class="plugin-card-name">
+            {{ plugin.name }}
+          </h3></Tooltip
         >
-          <template #trigger>
-            <Tag size="sm" class="plugin-status-badge is-warning">
-              {{ statusLabel }}
-            </Tag>
-          </template>
-        </Tooltip>
+        <Tag
+          as-child
+          v-if="plugin.updateAvailable || !plugin.compatibility.compatible"
+          size="sm"
+          class="plugin-status-badge is-warning"
+          ><span v-tooltip="statusTitle !== statusLabel ? statusTitle : undefined">
+            {{ statusLabel }}
+          </span></Tag
+        >
       </div>
 
       <div class="plugin-card-byline">
         <div v-if="plugin.author" class="plugin-card-meta">{{ plugin.author }}</div>
-        <Tooltip :content="getVersionTitle(plugin)">
-          <template #trigger>
-            <span class="plugin-card-version">{{ versionLabel }}</span>
-          </template>
-        </Tooltip>
+        <span v-tooltip="getVersionTitle(plugin)" class="plugin-card-version">{{
+          versionLabel
+        }}</span>
       </div>
     </div>
 
-    <Tooltip :content="plugin.description || '暂无描述'" overflow-only>
-      <template #trigger>
-        <p class="plugin-card-description">
-          {{ plugin.description || '暂无描述' }}
-        </p>
-      </template>
-    </Tooltip>
+    <Tooltip :content="plugin.description || '暂无描述'"
+      ><p class="plugin-card-description">
+        {{ plugin.description || '暂无描述' }}
+      </p></Tooltip
+    >
 
     <div v-if="compatibilityMessage" class="plugin-card-error is-warning">
       <Icon :icon="iconTriangleAlert" width="14" height="14" />
       <span>{{ compatibilityMessage }}</span>
     </div>
 
-    <div v-if="displayTags.length" class="plugin-feature-tags">
+    <div v-if="platformTag || displayTags.length" class="plugin-feature-tags">
+      <Tag v-if="platformTag" size="sm">{{ platformTag }}</Tag>
       <Tag v-for="tag in displayTags" :key="tag" size="sm">{{ tag }}</Tag>
     </div>
 
@@ -140,34 +145,20 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
         :source-name="getPluginSourceName(plugin.sourceName, plugin.sourceUrl)"
       />
       <div class="marketplace-stats">
-        <Tooltip content="安装和更新总量">
-          <template #trigger>
-            <span class="marketplace-stat-item">
-              <Icon :icon="iconArrowBarToDown" width="13" height="13" />
-              <span class="marketplace-stat-value">{{
-                formatCount(plugin.stats.installCount + plugin.stats.updateCount)
-              }}</span>
-            </span>
-          </template>
-        </Tooltip>
-        <Tooltip content="更新量">
-          <template #trigger>
-            <span class="marketplace-stat-item">
-              <Icon :icon="iconRefreshCw" width="13" height="13" />
-              <span class="marketplace-stat-value">{{
-                formatCount(plugin.stats.updateCount)
-              }}</span>
-            </span>
-          </template>
-        </Tooltip>
-        <Tooltip content="热度">
-          <template #trigger>
-            <span class="marketplace-stat-item">
-              <Icon :icon="iconPulse" width="13" height="13" />
-              <span class="marketplace-stat-value">{{ formatCount(plugin.stats.score) }}</span>
-            </span>
-          </template>
-        </Tooltip>
+        <span v-tooltip="'安装和更新总量'" class="marketplace-stat-item">
+          <Icon :icon="iconArrowBarToDown" width="13" height="13" />
+          <span class="marketplace-stat-value">{{
+            formatCount(plugin.stats.installCount + plugin.stats.updateCount)
+          }}</span>
+        </span>
+        <span v-tooltip="'更新量'" class="marketplace-stat-item">
+          <Icon :icon="iconRefreshCw" width="13" height="13" />
+          <span class="marketplace-stat-value">{{ formatCount(plugin.stats.updateCount) }}</span>
+        </span>
+        <span v-tooltip="'热度'" class="marketplace-stat-item">
+          <Icon :icon="iconPulse" width="13" height="13" />
+          <span class="marketplace-stat-value">{{ formatCount(plugin.stats.score) }}</span>
+        </span>
       </div>
     </div>
 
@@ -175,7 +166,7 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
       <div class="plugin-card-primary-actions">
         <Button
           variant="secondary"
-          size="xs"
+          size="default"
           class="plugin-share-btn"
           tooltip="复制插件分享链接"
           @click="emit('share', plugin)"
@@ -185,7 +176,7 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
         </Button>
         <Button
           variant="secondary"
-          size="xs"
+          size="default"
           class="plugin-settings-btn"
           :disabled="!plugin.repo"
           @click="emit('open-external', plugin.repo || plugin.homepage)"
@@ -197,9 +188,9 @@ const getVersionTitle = (plugin: PluginMarketplacePlugin) => {
 
       <Button
         variant="primary"
-        size="xs"
+        size="default"
         class="marketplace-install-btn"
-        :tooltip="installTitle"
+        :tooltip="installTitle !== installLabel ? installTitle : undefined"
         :loading="busy"
         :disabled="!canInstall || updatingAll || busy"
         @click="emit('install', plugin)"

@@ -1,5 +1,7 @@
-import { BrowserWindow, nativeImage, ipcMain } from 'electron';
-import { deflateSync } from 'zlib';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { app, BrowserWindow, ipcMain, nativeImage, nativeTheme } from 'electron';
+import { join } from 'path';
 import log from './logger';
 import type { NowPlayingPlaybackPayload } from '../shared/nowPlaying';
 
@@ -9,276 +11,105 @@ let hasCurrentTrack = false;
 let targetWindow: BrowserWindow | null = null;
 let thumbarSetup = false;
 
-// --- RGBA PNG Generator (支持抗锯齿) ---
+// --- Tabler 描边图标（样式迁移自 EchoMusicNext，PNG 由 build/icons/thumbar/svg 离线生成） ---
 
-function createRgbaPng(
-  width: number,
-  height: number,
-  drawPixels: (
-    setPixel: (x: number, y: number, r: number, g: number, b: number, a: number) => void,
-  ) => void,
-): Buffer {
-  const pixels = new Uint8Array(width * height * 4);
-
-  const setPixel = (x: number, y: number, r: number, g: number, b: number, a: number) => {
-    if (x < 0 || x >= width || y < 0 || y >= height) return;
-    const idx = (y * width + x) * 4;
-    // Alpha blending over black background
-    const alpha = a / 255;
-    pixels[idx] = Math.round(r * alpha);
-    pixels[idx + 1] = Math.round(g * alpha);
-    pixels[idx + 2] = Math.round(b * alpha);
-    pixels[idx + 3] = a;
-  };
-
-  drawPixels(setPixel);
-
-  // Build raw image data with None filter
-  const rawData = Buffer.alloc(height * (1 + width * 4));
-  for (let y = 0; y < height; y++) {
-    rawData[y * (1 + width * 4)] = 0; // filter: none
-    for (let x = 0; x < width * 4; x++) {
-      rawData[y * (1 + width * 4) + 1 + x] = pixels[y * width * 4 + x];
-    }
-  }
-
-  const compressed = deflateSync(rawData);
-
-  const crc32Table = new Int32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    crc32Table[n] = c;
-  }
-
-  const crc32 = (data: Buffer): number => {
-    let crc = -1;
-    for (let i = 0; i < data.length; i++) {
-      crc = crc32Table[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
-    }
-    return (crc ^ -1) >>> 0;
-  };
-
-  const writeChunk = (type: string, data: Buffer): Buffer => {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length);
-    const typeBuffer = Buffer.from(type, 'ascii');
-    const chunk = Buffer.concat([typeBuffer, data]);
-    const crcVal = crc32(chunk);
-    const crcBuf = Buffer.alloc(4);
-    crcBuf.writeUInt32BE(crcVal);
-    return Buffer.concat([len, chunk, crcBuf]);
-  };
-
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // color type: RGBA
-  ihdr[10] = 0; // compression
-  ihdr[11] = 0; // filter
-  ihdr[12] = 0; // interlace
-
-  return Buffer.concat([
-    signature,
-    writeChunk('IHDR', ihdr),
-    writeChunk('IDAT', compressed),
-    writeChunk('IEND', Buffer.alloc(0)),
-  ]);
-}
-
-// --- 图标绘制（64x64 超采样 + 抗锯齿） ---
-
-const ICON_SIZE = 64;
-const ICON_R = 43;
-const ICON_G = 90;
-const ICON_B = 58;
-
-/** 三角形 SDF（基于重心坐标的有符号距离） */
-function triangleSdf(
-  x: number,
-  y: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-  cx: number,
-  cy: number,
-): number {
-  const ex0 = bx - ax,
-    ey0 = by - ay;
-  const ex1 = cx - bx,
-    ey1 = cy - by;
-  const ex2 = ax - cx,
-    ey2 = ay - cy;
-  const d0 = ex0 * (y - ay) - ey0 * (x - ax);
-  const d1 = ex1 * (y - by) - ey1 * (x - bx);
-  const d2 = ex2 * (y - cy) - ey2 * (x - cx);
-  const inside = (d0 >= 0 && d1 >= 0 && d2 >= 0) || (d0 <= 0 && d1 <= 0 && d2 <= 0);
-  if (!inside) return Math.max(Math.abs(d0), Math.abs(d1), Math.abs(d2));
-  return -Math.min(Math.abs(d0), Math.abs(d1), Math.abs(d2));
-}
-
-/** 矩形 SDF */
-function rectSdf(
-  x: number,
-  y: number,
-  left: number,
-  top: number,
-  right: number,
-  bottom: number,
-): number {
-  const dx = Math.max(left - x, 0, x - right);
-  const dy = Math.max(top - y, 0, y - bottom);
-  const outsideDist = Math.sqrt(dx * dx + dy * dy);
-  const insideDist = Math.min(Math.max(left - x, x - right, 0), Math.max(top - y, y - bottom, 0));
-  const d = outsideDist + insideDist;
-  return dx > 0 || dy > 0 ? d : -d;
-}
-
-/** SDF → alpha（平滑抗锯齿过渡） */
-function sdfToAlpha(sdf: number, halfWidth: number): number {
-  const aa = 1.2;
-  if (sdf < -halfWidth) return 255;
-  if (sdf > halfWidth) return 0;
-  const t = (sdf + halfWidth) / (2 * halfWidth);
-  const edge = 0.5 - aa / (2 * halfWidth);
-  return Math.round(255 * Math.max(0, Math.min(1, 1 - (t - edge) / aa)));
-}
-
-// Previous: |◀◀
-function makePrevIcon(): Buffer {
-  return createRgbaPng(ICON_SIZE, ICON_SIZE, (setPixel) => {
-    const barL = 10,
-      barR = 16,
-      barT = 14,
-      barB = 50;
-    const t1 = { ax: 48, ay: 14, bx: 48, by: 50, cx: 26, cy: 32 };
-    const t2 = { ax: 60, ay: 14, bx: 60, by: 50, cx: 38, cy: 32 };
-    for (let y = 0; y < ICON_SIZE; y++) {
-      for (let x = 0; x < ICON_SIZE; x++) {
-        const d = Math.min(
-          rectSdf(x, y, barL, barT, barR, barB),
-          triangleSdf(x, y, t1.ax, t1.ay, t1.bx, t1.by, t1.cx, t1.cy),
-          triangleSdf(x, y, t2.ax, t2.ay, t2.bx, t2.by, t2.cx, t2.cy),
-        );
-        const alpha = sdfToAlpha(d, 2.0);
-        if (alpha > 0) setPixel(x, y, ICON_R, ICON_G, ICON_B, alpha);
-      }
-    }
-  });
-}
-
-// Play: ▶
-function makePlayIcon(): Buffer {
-  return createRgbaPng(ICON_SIZE, ICON_SIZE, (setPixel) => {
-    const ax = 18;
-    const ay = 10;
-    const bx = 18;
-    const by = 54;
-    const cx = 50;
-    const cy = 32;
-    for (let y = 0; y < ICON_SIZE; y++) {
-      for (let x = 0; x < ICON_SIZE; x++) {
-        const d = triangleSdf(x, y, ax, ay, bx, by, cx, cy);
-        const alpha = sdfToAlpha(d, 2.0);
-        if (alpha > 0) setPixel(x, y, ICON_R, ICON_G, ICON_B, alpha);
-      }
-    }
-  });
-}
-
-// Pause: ⏸
-function makePauseIcon(): Buffer {
-  return createRgbaPng(ICON_SIZE, ICON_SIZE, (setPixel) => {
-    const gap = 8;
-    const bw = 12;
-    const bh = 40;
-    const top = (ICON_SIZE - bh) / 2;
-    const bot = top + bh;
-    const l1 = (ICON_SIZE - gap) / 2 - bw;
-    const r1 = l1 + bw;
-    const l2 = (ICON_SIZE + gap) / 2;
-    const r2 = l2 + bw;
-    for (let y = 0; y < ICON_SIZE; y++) {
-      for (let x = 0; x < ICON_SIZE; x++) {
-        const d = Math.min(rectSdf(x, y, l1, top, r1, bot), rectSdf(x, y, l2, top, r2, bot));
-        const alpha = sdfToAlpha(d, 2.0);
-        if (alpha > 0) setPixel(x, y, ICON_R, ICON_G, ICON_B, alpha);
-      }
-    }
-  });
-}
-
-// Next: ▶▶|
-function makeNextIcon(): Buffer {
-  return createRgbaPng(ICON_SIZE, ICON_SIZE, (setPixel) => {
-    const barL = 48,
-      barR = 54,
-      barT = 14,
-      barB = 50;
-    const t1 = { ax: 4, ay: 14, bx: 4, by: 50, cx: 26, cy: 32 };
-    const t2 = { ax: 18, ay: 14, bx: 18, by: 50, cx: 40, cy: 32 };
-    for (let y = 0; y < ICON_SIZE; y++) {
-      for (let x = 0; x < ICON_SIZE; x++) {
-        const d = Math.min(
-          rectSdf(x, y, barL, barT, barR, barB),
-          triangleSdf(x, y, t1.ax, t1.ay, t1.bx, t1.by, t1.cx, t1.cy),
-          triangleSdf(x, y, t2.ax, t2.ay, t2.bx, t2.by, t2.cx, t2.cy),
-        );
-        const alpha = sdfToAlpha(d, 2.0);
-        if (alpha > 0) setPixel(x, y, ICON_R, ICON_G, ICON_B, alpha);
-      }
-    }
-  });
-}
-
-function makeHeartIcon(filled: boolean): Buffer {
-  const inside = (x: number, y: number, scale = 1) => {
-    const px = (x - (ICON_SIZE - 1) / 2) / (20 * scale);
-    const py = ((ICON_SIZE - 1) / 2 - y) / (20 * scale);
-    const sum = px * px + py * py - 1;
-    return sum * sum * sum - px * px * py * py * py <= 0;
-  };
-  return createRgbaPng(ICON_SIZE, ICON_SIZE, (setPixel) => {
-    for (let y = 0; y < ICON_SIZE; y++) {
-      for (let x = 0; x < ICON_SIZE; x++) {
-        if (inside(x, y) && (filled || !inside(x, y, 0.76))) {
-          setPixel(x, y, filled ? 232 : ICON_R, filled ? 43 : ICON_G, filled ? 91 : ICON_B, 255);
-        }
-      }
-    }
-  });
-}
-
-let cachedIcons: {
+type ThumbarIcons = {
   play: Electron.NativeImage;
   pause: Electron.NativeImage;
   prev: Electron.NativeImage;
   next: Electron.NativeImage;
   heart: Electron.NativeImage;
   heartFilled: Electron.NativeImage;
-} | null = null;
+};
 
-function getIcons() {
-  if (cachedIcons) return cachedIcons;
-  cachedIcons = {
-    play: nativeImage.createFromBuffer(makePlayIcon()),
-    pause: nativeImage.createFromBuffer(makePauseIcon()),
-    prev: nativeImage.createFromBuffer(makePrevIcon()),
-    next: nativeImage.createFromBuffer(makeNextIcon()),
-    heart: nativeImage.createFromBuffer(makeHeartIcon(false)),
-    heartFilled: nativeImage.createFromBuffer(makeHeartIcon(true)),
+// 深色任务栏用白色描边（-white），浅色任务栏用深色描边（-dark）；
+// 收藏实心心为固定强调红，不随主题变化。
+const iconCache = new Map<boolean, ThumbarIcons>();
+
+// 任务栏配色只跟随 Windows 系统设置，不跟随软件内主题：nativeTheme.shouldUseDarkColors
+// 会被 window/index.ts 的 themeSource 同步污染，因此像 EchoMusicNext 的 TrayIconTheme
+// 一样直接读注册表里任务栏的真实模式（浅色任务栏 → SystemUsesLightTheme=1）。
+const PERSONALIZE_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize';
+
+let taskbarLightTheme: boolean | null = null;
+
+const execFileAsync = promisify(execFile);
+
+const readTaskbarLightThemeAsync = async (): Promise<boolean> => {
+  try {
+    // 异步读取注册表：execSync 同步 spawn reg.exe 会阻塞主进程（正常 30-80ms，超时上限 2s）
+    const { stdout } = await execFileAsync(
+      'reg',
+      ['query', PERSONALIZE_KEY, '/v', 'SystemUsesLightTheme'],
+      { timeout: 2000 },
+    );
+    return /SystemUsesLightTheme\s+REG_DWORD\s+0x1\b/.test(stdout);
+  } catch {
+    // 读取失败按深色任务栏处理（Windows 默认配色）
+    return false;
+  }
+};
+
+let refreshingTaskbarLightTheme = false;
+
+/** 异步刷新任务栏明暗缓存；读取结果变化时重建图标并重新应用任务栏按钮。 */
+const refreshTaskbarLightTheme = async (): Promise<void> => {
+  if (refreshingTaskbarLightTheme) return;
+  refreshingTaskbarLightTheme = true;
+  try {
+    const light = await readTaskbarLightThemeAsync();
+    if (light === taskbarLightTheme) return;
+    taskbarLightTheme = light;
+    iconCache.clear();
+    const win = targetWindow;
+    if (win && !win.isDestroyed()) applyThumbarButtons(win);
+  } finally {
+    refreshingTaskbarLightTheme = false;
+  }
+};
+
+const ensureTaskbarLightTheme = (): boolean | null => {
+  if (taskbarLightTheme === null) {
+    // 首帧先不设置任务栏按钮：注册表读取是异步的，先按默认深色渲染会在浅色
+    // 任务栏上闪一帧错误图标。读取完成后 refreshTaskbarLightTheme 会重新应用。
+    void refreshTaskbarLightTheme();
+  }
+  return taskbarLightTheme;
+};
+
+const resolveIconPath = (file: string) =>
+  app.isPackaged
+    ? join(process.resourcesPath, 'icons', 'thumbar', file)
+    : join(__dirname, '../../build/icons/thumbar', file);
+
+const loadIcons = (light: boolean): ThumbarIcons => {
+  const suffix = light ? 'dark' : 'white';
+  const load = (file: string) => nativeImage.createFromPath(resolveIconPath(file));
+  return {
+    prev: load(`prev-${suffix}.png`),
+    next: load(`next-${suffix}.png`),
+    play: load(`play-${suffix}.png`),
+    pause: load(`pause-${suffix}.png`),
+    heart: load(`heart-${suffix}.png`),
+    heartFilled: load('heart-filled-red.png'),
   };
-  return cachedIcons;
+};
+
+function getIcons(): ThumbarIcons | null {
+  const light = ensureTaskbarLightTheme();
+  if (light === null) return null;
+  let icons = iconCache.get(light);
+  if (!icons) {
+    icons = loadIcons(light);
+    iconCache.clear();
+    iconCache.set(light, icons);
+  }
+  return icons;
 }
 
-function buildThumbarButtons(win: BrowserWindow): Electron.ThumbarButton[] {
+function buildThumbarButtons(win: BrowserWindow): Electron.ThumbarButton[] | null {
   const icons = getIcons();
+  if (!icons) return null;
   return [
     {
       tooltip: '上一曲',
@@ -324,7 +155,9 @@ function buildThumbarButtons(win: BrowserWindow): Electron.ThumbarButton[] {
 
 function applyThumbarButtons(win: BrowserWindow) {
   if (win.isDestroyed()) return false;
-  const result = win.setThumbarButtons(buildThumbarButtons(win));
+  const buttons = buildThumbarButtons(win);
+  if (!buttons) return false; // 主题尚未读出，等异步刷新完成后重新应用
+  const result = win.setThumbarButtons(buttons);
   log.info('[Thumbar] setThumbarButtons result:', result);
   return result;
 }
@@ -341,6 +174,13 @@ export function setupThumbarButtons(win: BrowserWindow) {
   }
   if (!thumbarSetup) {
     thumbarSetup = true;
+
+    // nativeTheme updated 在系统主题设置变化（WM_SETTINGCHANGE）时触发；软件内
+    // 主题切换同样会走到这里，但任务栏只认注册表里的系统模式，值不变就不刷新
+    nativeTheme.on('updated', () => {
+      // 应用内主题切换同样会触发本事件，注册表读取改为异步，避免阻塞主进程
+      void refreshTaskbarLightTheme();
+    });
 
     ipcMain.on('thumbar:update-play-state', (event, isPlaying: boolean) => {
       const win = targetWindow;

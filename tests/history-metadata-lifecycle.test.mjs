@@ -1,3 +1,4 @@
+import { userSessionWatch } from './helpers/user-session.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -21,6 +22,13 @@ new Function(
     format: 'cjs',
   }).code,
 )(sessionModule, sessionModule.exports);
+// 统计快照计算为无外部依赖的纯函数模块，注入真实实现以响应页面 setup 的依赖。
+const historyStatsModule = { exports: {} };
+new Function(
+  'module',
+  'exports',
+  transformSync(read('../src/shared/historyStats.ts'), { loader: 'ts', format: 'cjs' }).code,
+)(historyStatsModule, historyStatsModule.exports);
 
 function fixture(t) {
   const callbacks = [],
@@ -48,6 +56,7 @@ function fixture(t) {
     },
   });
   const dependencies = {
+    '../../shared/historyStats': historyStatsModule.exports,
     vue: {
       ...vue,
       ...Object.fromEntries(
@@ -66,6 +75,7 @@ function fixture(t) {
         { [`use${name[0].toUpperCase()}${name.slice(1)}Store`]: () => ({}) },
       ]),
     ),
+    '@/utils/watchUserSession': userSessionWatch,
     '@/utils/userSession': sessionModule.exports,
     '@/utils/cover': { createThemedIconCoverUrl: () => '' },
     '@/components/music/songContextMenuExtensions': {

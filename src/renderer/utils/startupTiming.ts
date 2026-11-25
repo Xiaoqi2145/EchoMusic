@@ -9,8 +9,7 @@ export const markStartup = (stage: string) => {
     .getEntriesByType('mark')
     .filter((entry) => entry.name.startsWith('echo:'));
   const navigation = performance.getEntriesByType('navigation')[0] as
-    | PerformanceNavigationTiming
-    | undefined;
+    PerformanceNavigationTiming | undefined;
   logger.info('Startup', stage, {
     ...Object.fromEntries(
       stages.map((entry) => [`${entry.name.slice(5)}Ms`, Math.round(entry.startTime * 10) / 10]),
@@ -18,15 +17,4 @@ export const markStartup = (stage: string) => {
     documentResponseStartMs: navigation ? Math.round(navigation.responseStart) : undefined,
     documentResponseEndMs: navigation ? Math.round(navigation.responseEnd) : undefined,
   });
-};
-
-// Reveal the initial Vue route once mounted, or expose startup errors immediately.
-export const finishStartup = () => {
-  document.getElementById('startup-placeholder')?.remove();
-  document.documentElement.removeAttribute('data-echo-starting');
-};
-
-export const updateStartupStatus = (message: string) => {
-  const status = document.querySelector('#startup-placeholder .startup-status');
-  if (status) status.textContent = message;
 };

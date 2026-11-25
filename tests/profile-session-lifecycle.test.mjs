@@ -1,3 +1,5 @@
+import { userIdentity } from './helpers/user-identity.mjs';
+import { userSessionWatch } from './helpers/user-session.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -22,6 +24,15 @@ new Function(
     { loader: 'ts', format: 'cjs' },
   ).code,
 )(sessionModule, sessionModule.exports);
+const vipModule = { exports: {} };
+new Function(
+  'module',
+  'exports',
+  transformSync(
+    readFileSync(new URL('../src/renderer/utils/accountVip.ts', import.meta.url), 'utf8'),
+    { loader: 'ts', format: 'cjs' },
+  ).code,
+)(vipModule, vipModule.exports);
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((a, b) => {
@@ -87,12 +98,16 @@ function fixture(t) {
     return { status: 1 };
   };
   const deps = {
+    '@/components/ui/tooltip': { vTooltip: {} },
     vue: { ...vue, onMounted() {}, onUnmounted: (fn) => unmounts.push(fn) },
     'vue-router': { useRouter: () => ({ push() {} }) },
+    '@/utils/watchUserSession': userSessionWatch,
     '@/utils/userSession': sessionModule.exports,
     '@/stores/setting': {
       useSettingStore: () => ({ autoReceiveVip: false, vipClaimEnabled: false }),
     },
+    '@/utils/accountVip': vipModule.exports,
+    '@/utils/userIdentity': userIdentity,
     '@/stores/user': { useUserStore: () => user },
     '@/stores/loginDevices': { useLoginDeviceStore: () => devices },
     '@/stores/toast': {
@@ -177,6 +192,33 @@ function fixture(t) {
   };
 }
 
+test('membership badges distinguish deluxe from super and react to refreshed VIP data', (t) => {
+  const f = fixture(t);
+  f.user.info.extendsInfo.vip = {
+    vip_type: 6,
+    user_type: 13,
+    svip_level: 4,
+    vip_end_time: '2026-12-31T12:00:00',
+    busi_vip: [{ product_type: 'svip', is_vip: 1 }],
+  };
+  assert.equal(f.view.superVip.value, false);
+  assert.equal(f.view.deluxeVip.value, true);
+  assert.equal(f.view.deluxeVipMembership.value.vip_end_time, '2026-12-31T12:00:00');
+  f.user.info.extendsInfo.vip = {
+    vip_type: 6,
+    user_type: 29,
+    su_vip_end_time: '2026-11-30T12:00:00',
+  };
+  assert.equal(f.view.superVip.value, true);
+  assert.equal(f.view.superVipMembership.value.vip_end_time, '2026-11-30T12:00:00');
+  assert.equal(f.view.svip.value, undefined);
+  f.user.info.extendsInfo.vip = { vip_type: 0, user_type: 0, busi_vip: [] };
+  assert.equal(f.view.superVip.value, false);
+  assert.equal(f.view.deluxeVip.value, false);
+  assert.equal(f.view.superVipMembership.value, undefined);
+  assert.equal(f.view.deluxeVipMembership.value, undefined);
+});
+
 for (const signature of ['签'.repeat(100), '']) {
   test(`profile saves ${signature ? 'a 100-character signature' : 'an empty signature'}`, async (t) => {
     const f = fixture(t);
@@ -227,6 +269,7 @@ for (const [name, change] of Object.entries({
     await flush();
     f.view.socialDrawerOpen.value = true;
     f.view.showProfileEditor.value = true;
+    f.view.showAccountSwitcher.value = true;
     f.view.profileForm.nickname = 'old';
     f.view.showKickConfirm.value = true;
     f.view.socialChatDraft.value = 'old draft';
@@ -236,6 +279,7 @@ for (const [name, change] of Object.entries({
     assert.equal(f.view.socialChatTarget.value, null);
     assert.equal(f.view.socialChatDraft.value, '');
     assert.equal(f.view.showProfileEditor.value, false);
+    assert.equal(f.view.showAccountSwitcher.value, false);
     assert.equal(f.view.profileForm.nickname, '');
     assert.equal(f.view.showKickConfirm.value, false);
     assert.equal(f.view.socialDrawerOpen.value, false);
@@ -332,6 +376,37 @@ const emptyFriendsResponse = {
   error_code: 0,
 };
 
+test('merged follow lists retain artist-only entries so counts match the profile total', async (t) => {
+  const f = fixture(t);
+  f.user.info.extendsInfo.detail.follows = 5;
+  const records = [
+    { userid: 905125506, nickname: '甜橙' },
+    { userid: 1435463709, singerid: 810483, nickname: '邓寓君(等什么君)' },
+    { userid: 710628649, singerid: 85143, nickname: '蒋雪儿Snow.J' },
+    { userid: 0, singerid: 3520, nickname: '周杰伦' },
+    { userid: 359594431, singerid: 720936, nickname: '买辣椒也用券' },
+  ];
+  f.api.getUserFollow = async () => ({ status: 1, data: { total: 5, lists: records } });
+  assert.equal(f.view.followCount.value, 5);
+  await f.view.loadSocialList('follow');
+  assert.equal(f.view.followCount.value, 5);
+  assert.equal(f.view.socialUsers.follow.length, 5);
+  const artist = f.view.socialUsers.follow.find((row) => row.nickname === '周杰伦');
+  assert.equal(artist.key, 'singer:3520');
+  assert.equal(artist.friendAction, '');
+  assert.equal(artist.canMessage, false);
+  assert.equal(artist.description, '歌手');
+  f.view.openSocialChat(artist);
+  await f.view.toggleSocialFollow(artist);
+  assert.equal(f.view.socialChatTarget.value, null);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.view.mapSocialUser({ userid: 0 }, 0, 'follow'), null);
+  const otherArtist = f.view.mapSocialUser({ userid: 0, singerid: 999 }, 0, 'follow');
+  assert.notEqual(otherArtist.key, artist.key);
+  assert.equal(f.view.mapSocialUser({ userid: 3520 }, 0, 'follow').canMessage, true);
+  assert.equal(f.view.mapSocialUser({ singerid: 3520 }, 0, 'follow').canMessage, false);
+});
+
 for (const hasCachedFriends of [false, true]) {
   test(`real empty friends response succeeds with cached friends=${hasCachedFriends}`, async (t) => {
     const f = fixture(t);
@@ -386,7 +461,7 @@ test('old follow finally does not release a new operation for the same user', as
   assert.equal(f.view.socialFollowPending.size, 0);
 });
 
-test('follow success immediately updates every list and count before slow refreshes finish', async (t) => {
+test('follow success immediately updates every list and count, and locks the row through refreshes', async (t) => {
   const f = fixture(t),
     gate = deferred();
   await Promise.all(['follow', 'friends', 'fans'].map((tab) => f.view.loadSocialList(tab)));
@@ -400,11 +475,14 @@ test('follow success immediately updates every list and count before slow refres
   assert.equal(f.view.followCount.value, 1);
   assert.equal(f.view.friendCount.value, 1);
   assert.equal(f.view.socialUsers.friends[0].meta, '互相关注');
-  assert.equal(f.view.socialFollowPending.has('123'), false);
+  // 刷新未完成时仍处于 pending：期间重复点击必须被忽略
+  assert.equal(f.view.socialFollowPending.has('123'), true);
   gate.resolve(list()); // 上游列表暂时还未同步写操作。
   await pending;
   assert.equal(f.view.followCount.value, 1);
   assert.equal(f.view.friendCount.value, 1);
+  // 写入 + 刷新整段流程结束后才解锁
+  assert.equal(f.view.socialFollowPending.has('123'), false);
 });
 
 test('unfollow immediately removes follow and friend rows and updates the fan button despite stale responses', async (t) => {
@@ -476,28 +554,28 @@ test('already-followed response repairs the local button and list without claimi
   assert.deepEqual(f.notices, [['info', '已关注该用户']]);
 });
 
-test('an earlier refresh cannot unlock a subsequent opposite write for the same user', async (t) => {
+test('an in-flight refresh keeps the row locked against an opposite write', async (t) => {
   const f = fixture(t),
-    refresh = deferred(),
-    write = deferred();
+    refresh = deferred();
   await f.view.loadSocialList('fans');
   for (const name of ['getUserFollow', 'getUserFriends', 'getUserFans']) {
     f.api[name] = () => refresh.promise.then(() => (name === 'getUserFans' ? list(123) : list()));
   }
+  let oppositeWrites = 0;
+  f.api.deleteUserFollow = async () => {
+    oppositeWrites++;
+    return { status: 1 };
+  };
   const first = f.view.toggleSocialFollow(f.view.socialUsers.fans[0]);
   await flush();
-  f.api.deleteUserFollow = () => write.promise;
-  const second = f.view.toggleSocialFollow(f.view.socialUsers.fans[0]);
+  // 第一次写入已成功、刷新尚未结束：再次点击必须被忽略，不得发起相反写入
+  await f.view.toggleSocialFollow(f.view.socialUsers.fans[0]);
+  assert.equal(oppositeWrites, 0);
   assert.equal(f.view.socialFollowPending.has('123'), true);
   refresh.resolve(list());
   await first;
-  assert.equal(f.view.socialFollowPending.has('123'), true);
-  write.resolve({ status: 1 });
-  await second;
+  // 写入 + 刷新整段流程结束后才解锁
   assert.equal(f.view.socialFollowPending.has('123'), false);
-  assert.equal(f.view.socialUsers.fans[0].friendAction, 'follow');
-  assert.equal(f.view.followCount.value, 0);
-  assert.equal(f.view.friendCount.value, 0);
 });
 
 test('unloaded counts update immediately and failed refreshes preserve the successful relationship', async (t) => {
@@ -932,4 +1010,41 @@ test('duplicate sends and over-limit drafts do not dispatch extra messages', asy
   gate.resolve({ errcode: 0, data: { msgid: 'one' } });
   await first;
   assert.equal(f.view.socialChatMessages.value.length, 1);
+});
+
+test('all social list kinds map returned identities and keep artist-only entries non-actionable', (t) => {
+  const f = fixture(t);
+  for (const tab of ['friends', 'follow', 'fans', 'visitors']) {
+    const item = f.view.mapSocialUser(
+      {
+        userid: 123,
+        nickname: '测试用户',
+        kq_talent: 32,
+        vip_type: 6,
+        auth_info: '歌词制作达人',
+        user_type: 0,
+        student_status: 1,
+      },
+      0,
+      tab,
+    );
+    assert.deepEqual(
+      item.badges.map((badge) => badge.label),
+      ['豪华VIP', '学生', '歌词制作达人'],
+    );
+    assert.match(item.identityIcon, /20180627153930257837/);
+  }
+  const artist = f.view.mapSocialUser(
+    { userid: 0, singerid: 6076, nickname: '测试歌手', iden_type: 1 },
+    0,
+    'follow',
+  );
+  assert.equal(artist.key, 'singer:6076');
+  assert.equal(artist.canMessage, false);
+  assert.equal(artist.friendAction, '');
+  assert.deepEqual(
+    artist.badges.map((badge) => badge.label),
+    ['歌手'],
+  );
+  assert.match(artist.identityIcon, /20180627153852371280/);
 });

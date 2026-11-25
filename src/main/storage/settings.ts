@@ -1,11 +1,17 @@
 import { MAIN_WINDOW_DEFAULT_SIZE } from '../windowSizing';
 import { DEFAULT_WINDOW_BACKGROUND, type WindowBackground } from '../../shared/windowBackground';
+import { DEFAULT_DEVTOOLS_DEBUG_PORT, normalizeDevToolsDebugPort } from '../../shared/devTools';
 import { normalizeClosePreferences, type ClosePreferences, type ThemeMode } from '../../shared/app';
 import type { DesktopLyricSettings } from '../../shared/desktopLyric';
 import { DEFAULT_DESKTOP_LYRIC_SETTINGS } from '../../shared/desktopLyric';
 import type { LogSettings } from '../../shared/logging';
 import { DEFAULT_LOG_SETTINGS } from '../../shared/logging';
 import { getKvStorage } from './kv';
+import {
+  DEFAULT_TASKBAR_LYRIC_SETTINGS,
+  normalizeTaskbarLyricSettings,
+  type TaskbarLyricSettings,
+} from '../../shared/taskbar';
 
 export type MainWindowState = {
   width: number;
@@ -35,9 +41,11 @@ export type MainAppSettings = ClosePreferences & {
   highDpiEnabled: boolean;
   dpiScale: number;
   devToolsEnabled: boolean;
+  devToolsDebugPort: number;
   taskbarCoverPreview: boolean;
   taskbarProgress: boolean;
   taskbarPlayerEnabled: boolean;
+  taskbarLyric: TaskbarLyricSettings;
   windowState: MainWindowState;
   miniPlayerWindowState: MiniPlayerWindowState;
 };
@@ -68,9 +76,11 @@ export const DEFAULT_MAIN_APP_SETTINGS: MainAppSettings = {
   highDpiEnabled: false,
   dpiScale: 1,
   devToolsEnabled: false,
+  devToolsDebugPort: DEFAULT_DEVTOOLS_DEBUG_PORT,
   taskbarCoverPreview: false,
   taskbarProgress: true,
   taskbarPlayerEnabled: false,
+  taskbarLyric: { ...DEFAULT_TASKBAR_LYRIC_SETTINGS },
   windowState: {
     ...MAIN_WINDOW_DEFAULT_SIZE,
     isMaximized: false,
@@ -106,6 +116,7 @@ export const getMainAppSettings = (): MainAppSettings => {
   return {
     ...merged,
     ...normalizeClosePreferences(merged),
+    taskbarLyric: normalizeTaskbarLyricSettings(saved?.taskbarLyric),
     windowState: {
       ...DEFAULT_MAIN_APP_SETTINGS.windowState,
       ...(saved?.windowState ?? {}),
@@ -151,6 +162,9 @@ export const getHighDpiSettings = () => {
 };
 
 export const getDevToolsEnabledSetting = () => Boolean(getMainAppSettings().devToolsEnabled);
+
+export const getDevToolsDebugPortSetting = () =>
+  normalizeDevToolsDebugPort(getMainAppSettings().devToolsDebugPort);
 
 export const getPersistedLogSettings = (): LogSettings =>
   getKvStorage().get<LogSettings>(LOG_SETTINGS_KEY) ?? DEFAULT_LOG_SETTINGS;

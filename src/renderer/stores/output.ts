@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { computed, ref, watch } from 'vue';
+import { computed, effectScope, ref, watch } from 'vue';
 import { useSettingStore } from './setting';
 
 export interface OutputTargetView {
@@ -67,11 +67,18 @@ export const useOutputStore = defineStore('output', () => {
   const switchingLocal = ref(false);
   const browsing = ref(false);
   // 主进程按真实扫描生命周期上报，诊断文案在描述失败等场景下不是搜索态。
-  const searching = computed(() => refreshing.value || remoteSearching.value);
+  const searching = computed(
+    () => settingStore.networkPlaybackEnabled && (refreshing.value || remoteSearching.value),
+  );
   const visibleTargets = computed(() => targets.value);
   let started = false;
+  // 长期副作用宿主：与 store 单例同生命周期，永不 stop。
+  // 避免 bind() 在 setup 阶段被调用时，watch 绑定到调用方组件 scope，
+  // 组件卸载后同步静默失效（started 标记还会阻止重新注册）。
+  const effects = effectScope(true);
   let browsingRequests = 0;
   let refreshFlight: Promise<void> | null = null;
+  let discoveryRevision = 0;
 
   function apply(view: OutputView | null | undefined): void {
     if (!view) return;
@@ -90,37 +97,57 @@ export const useOutputStore = defineStore('output', () => {
     const api = outputApi();
     if (!api) return;
     started = true;
-    api.onEvent((event) => {
-      if (event?.type === 'session-ended') {
-        error.value = '设备已断开，已暂停并保留队列。不会自动改回本机播放';
-      }
-      if (event?.payload && typeof event.payload === 'object') apply(event.payload as OutputView);
+    effects.run(() => {
+      api.onEvent((event) => {
+        if (event?.type === 'session-ended') {
+          error.value = '设备已断开，已暂停并保留队列。不会自动改回本机播放';
+        }
+        if (event?.payload && typeof event.payload === 'object') apply(event.payload as OutputView);
+      });
+      watch(
+        () => settingStore.networkPlaybackEnabled,
+        (enabled) => {
+          const revision = ++discoveryRevision;
+          remoteSearching.value = false;
+          void api
+            .setEnabled(Boolean(enabled))
+            .then((view) => {
+              if (revision !== discoveryRevision) return;
+              apply(view);
+              if (enabled && browsing.value) {
+                void (async () => {
+                  await refreshFlight;
+                  if (revision === discoveryRevision) await refresh();
+                })();
+              }
+            })
+            .catch((caught: unknown) => {
+              if (revision !== discoveryRevision) return;
+              diagnostics.value = caught instanceof Error ? caught.message : '网络播放开关未能同步';
+            });
+        },
+        { immediate: true, flush: 'sync' },
+      );
     });
-    watch(
-      () => settingStore.networkPlaybackEnabled,
-      (enabled) => {
-        void api
-          .setEnabled(Boolean(enabled))
-          .then(apply)
-          .catch((caught: unknown) => {
-            diagnostics.value = caught instanceof Error ? caught.message : '网络播放开关未能同步';
-          });
-      },
-      { immediate: true },
-    );
   }
 
   async function refresh(): Promise<void> {
+    if (!settingStore.networkPlaybackEnabled) return;
     if (refreshFlight) return refreshFlight;
     const api = outputApi();
     if (!api) return;
     refreshing.value = true;
     error.value = '';
+    const revision = discoveryRevision;
     refreshFlight = (async () => {
       try {
-        targets.value = await api.refresh();
-        apply(await api.getSession());
+        const nextTargets = await api.refresh();
+        if (revision !== discoveryRevision) return;
+        targets.value = nextTargets;
+        const view = await api.getSession();
+        if (revision === discoveryRevision) apply(view);
       } catch (caught) {
+        if (revision !== discoveryRevision) return;
         error.value = caught instanceof Error ? caught.message : '刷新设备失败';
       } finally {
         refreshing.value = false;

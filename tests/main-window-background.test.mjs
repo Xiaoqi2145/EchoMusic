@@ -1,3 +1,4 @@
+import * as throttling from '../src/main/windowBackgroundThrottling.ts';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
@@ -18,6 +19,7 @@ const compiled = {
   background: compile('../src/main/macBackgroundMode.ts'),
   app: compile('../src/shared/app.ts'),
   zoom: compile('../src/shared/windowZoom.ts'),
+  startup: compile('../src/main/window/startup.ts'),
 };
 const noop = () => {};
 
@@ -26,6 +28,9 @@ async function setup({
   platform = 'darwin',
   hideDockInBackground = true,
   hideMenuBarInBackground = true,
+  startMinimized = false,
+  isMaximized = false,
+  finishStartup = true,
 } = {}) {
   const events = [];
   const timers = new Map();
@@ -33,6 +38,7 @@ async function setup({
   let timerId = 0;
   let activeMode = 'main';
   let quitCalls = 0;
+  let stateOptions;
   let dockShow = () => Promise.resolve();
   const saved = {
     closeBehavior: behavior,
@@ -41,12 +47,13 @@ async function setup({
     theme: 'system',
     windowBackground: { enabled: false, frosted: false },
     rememberWindowSize: true,
-    windowState: { width: 1150, height: 750, isMaximized: false },
+    windowState: { width: 1150, height: 750, isMaximized },
     windowZoomLevel: 0,
-    startMinimized: false,
+    startMinimized,
   };
   const app = Object.assign(new EventEmitter(), {
     setLoginItemSettings: noop,
+    focus: noop,
     quit() {
       quitCalls++;
       app.emit('before-quit');
@@ -60,6 +67,11 @@ async function setup({
     },
   });
   class FakeWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.throttled = options.webPreferences.backgroundThrottling;
+    }
     visible = false;
     focused = false;
     minimized = false;
@@ -68,9 +80,13 @@ async function setup({
     skipTaskbar = false;
     fullscreenRequests = [];
     webContents = Object.assign(new EventEmitter(), {
+      mainFrame: {},
       isDestroyed: () => this.destroyed,
       send: noop,
       setWindowOpenHandler: noop,
+      setBackgroundThrottling: (value) => {
+        this.throttled = value;
+      },
     });
     isDestroyed() {
       return this.destroyed;
@@ -95,6 +111,10 @@ async function setup({
     }
     setSheetOffset() {}
     setBackgroundColor() {}
+    maximize() {
+      events.push('window:maximize');
+      this.show(); // Electron may present a hidden window when maximizing it.
+    }
     loadFile() {}
     show() {
       events.push('window:show');
@@ -114,6 +134,7 @@ async function setup({
     }
     restore() {
       this.minimized = false;
+      this.emit('restore');
     }
     moveTop() {
       events.push('window:move-top');
@@ -124,9 +145,12 @@ async function setup({
     }
   }
   const mocks = {
+    '../windowBackgroundThrottling': throttling,
+    './windowBackgroundThrottling': throttling,
     'node:os': { release: () => '25.0.0' },
     path: { join },
     electron: {
+      ipcMain: new EventEmitter(),
       app,
       BrowserWindow: FakeWindow,
       nativeTheme: Object.assign(new EventEmitter(), { themeSource: 'system' }),
@@ -167,7 +191,20 @@ async function setup({
     '../diagnostics/memory': { logMainMemory: async () => {} },
     '../windowSizing': { resolveMainWindowPlacement: () => ({ bounds: saved.windowState }) },
     '../../shared/windowing': { isWaylandWindowingBackend: () => false },
-    './state': { trackMainWindowState: () => ({ flush: noop, dispose: noop }) },
+    // devTools 只提供调试端口常量与归一化，本测试不覆盖其行为，给默认值桩即可
+    '../../shared/devTools': {
+      DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
+      MIN_DEVTOOLS_DEBUG_PORT: 1024,
+      MAX_DEVTOOLS_DEBUG_PORT: 65535,
+      normalizeDevToolsDebugPort: (value) => Number(value) || 9223,
+      parseDevToolsDebugPort: () => null,
+    },
+    './state': {
+      trackMainWindowState: (_win, options) => {
+        stateOptions = options;
+        return { flush: noop, dispose: noop };
+      },
+    },
     './pointer': { installWindowPointerEvents: noop },
     './windowsComposition': { supportsWindowsAccent: () => false, applyWindowsComposition: noop },
     './macComposition': { applyMacWindowBackground: noop },
@@ -198,13 +235,21 @@ async function setup({
   mocks['../../shared/app'] = evaluate(compiled.app);
   mocks['./chrome'] = evaluate(compiled.chrome);
   mocks['../../shared/windowZoom'] = evaluate(compiled.zoom);
+  mocks['./startup'] = evaluate(compiled.startup);
   const fullscreen = (mocks['./fullscreen'] = evaluate(compiled.fullscreen));
   const background = (mocks['../macBackgroundMode'] = evaluate(compiled.background));
   background.registerMacTrayVisibility((visible) => events.push(`tray:${visible}`));
   const api = evaluate(compiled.window);
   api.registerMainWindowPreferenceHandlers();
   const win = await api.createWindow();
-  win.emit('ready-to-show');
+  const mounted = () =>
+    mocks.electron.ipcMain.emit('main-window:page-mounted', {
+      sender: win.webContents,
+      senderFrame: win.webContents.mainFrame,
+    });
+  if (finishStartup) {
+    mounted();
+  }
   events.length = 0;
   return {
     api,
@@ -215,6 +260,8 @@ async function setup({
     background,
     fullscreen,
     saved,
+    mounted,
+    statePersistenceEnabled: () => stateOptions.enabled(),
     get quitCalls() {
       return quitCalls;
     },
@@ -293,6 +340,49 @@ for (const entry of ['native', 'request']) {
     }
   });
 }
+
+for (const hideDockInBackground of [false, true]) {
+  for (const hideMenuBarInBackground of [false, true]) {
+    test(`hiding to background matches tray close: Dock hidden=${hideDockInBackground}, menu bar hidden=${hideMenuBarInBackground}`, async () => {
+      const e = await setup({ hideDockInBackground, hideMenuBarInBackground });
+      e.api.hideMainWindowToBackground();
+      assert.equal(e.win.isVisible(), false);
+      assert.equal(e.quitCalls, 0);
+      const hasHiddenIcon = hideDockInBackground || hideMenuBarInBackground;
+      assert.equal(e.background.isMacBackgroundMode(), hasHiddenIcon);
+      assert.deepEqual(e.events, [
+        'window:hide',
+        ...(hasHiddenIcon ? [`tray:${!hideMenuBarInBackground}`] : []),
+        ...(hideDockInBackground ? ['dock:hide'] : []),
+      ]);
+      e.events.length = 0;
+      await e.api.restoreWindow();
+      assert.equal(e.win.isVisible(), true);
+      assert.equal(e.background.isMacBackgroundMode(), false);
+      assert.equal(e.events.includes('dock:show'), hideDockInBackground);
+    });
+  }
+}
+
+test('hiding to background with exit behavior only hides the window', async () => {
+  const e = await setup({ behavior: 'exit' });
+  e.api.hideMainWindowToBackground();
+  assert.equal(e.win.isVisible(), false);
+  assert.equal(e.win.isDestroyed(), false);
+  assert.equal(e.quitCalls, 0);
+  assert.equal(e.background.isMacBackgroundMode(), false);
+  assert.deepEqual(e.events, ['window:hide']);
+});
+
+test('fullscreen hide to background waits for AppKit to leave the Space', async () => {
+  const e = await setup();
+  e.settleFullscreen(true);
+  e.api.hideMainWindowToBackground();
+  assert.deepEqual(e.win.fullscreenRequests, [false]);
+  assert.deepEqual(e.events, []);
+  e.settleFullscreen(false);
+  assert.deepEqual(e.events, ['window:hide', 'tray:false', 'dock:hide']);
+});
 
 test('fullscreen close waits for AppKit to leave the Space before hiding icons', async () => {
   const e = await setup();
@@ -609,4 +699,77 @@ test('a pending fullscreen close applies the latest independent icon preferences
   assert.equal(e.win.isVisible(), false);
   assert.deepEqual(e.events, ['window:hide', 'tray:false']);
   assert.equal(e.timers.size, 0);
+});
+
+test('startup waits for the mounted page before showing or restoring maximization', async () => {
+  const e = await setup({ finishStartup: false, isMaximized: true });
+  assert.equal(e.win.options.paintWhenInitiallyHidden, false);
+  assert.equal(e.win.isVisible(), false);
+  e.win.emit('ready-to-show');
+  assert.equal(e.win.isVisible(), false);
+  assert.deepEqual(e.events, []);
+  e.mounted();
+  assert.equal(e.win.isVisible(), true);
+  assert.equal(e.events[0], 'window:maximize');
+});
+
+test('minimized startup stays hidden even with saved maximization until explicitly restored', async () => {
+  const e = await setup({ startMinimized: true, isMaximized: true });
+  assert.equal(e.win.options.paintWhenInitiallyHidden, false);
+  assert.equal(e.win.options.webPreferences.backgroundThrottling, true);
+  assert.equal(e.win.throttled, true);
+  assert.equal(e.win.isVisible(), false);
+  assert.equal(e.statePersistenceEnabled(), false);
+  assert.deepEqual(e.events, []);
+  await e.api.restoreWindow();
+  assert.equal(e.win.isVisible(), true);
+  assert.equal(e.win.throttled, false);
+  assert.equal(e.events[0], 'window:maximize');
+  assert.equal(e.statePersistenceEnabled(), true);
+});
+
+for (const platform of ['win32', 'darwin', 'linux']) {
+  test(`${platform} main window throttles only while hidden or minimized`, async () => {
+    const e = await setup({ platform });
+    assert.equal(e.win.throttled, false);
+    e.win.emit('blur');
+    assert.equal(e.win.throttled, false);
+    e.win.minimized = true;
+    e.win.emit('minimize');
+    assert.equal(e.win.throttled, true);
+    await e.api.showMainWindow();
+    assert.equal(e.win.throttled, false);
+    e.api.hideMainWindow();
+    assert.equal(e.win.throttled, true);
+    e.win.emit('restore');
+    assert.equal(e.win.throttled, true, 'restore must not animate a hidden window');
+    await e.api.showMainWindow();
+    assert.equal(e.win.throttled, false);
+  });
+}
+
+test('an early restore request waits for the mounted page', async () => {
+  const e = await setup({ finishStartup: false });
+  const restoring = e.api.restoreWindow();
+  await new Promise(setImmediate);
+  assert.equal(e.win.isVisible(), false);
+  e.win.emit('ready-to-show');
+  await new Promise(setImmediate);
+  assert.equal(e.win.isVisible(), false);
+  e.mounted();
+  await restoring;
+  assert.equal(e.win.isVisible(), true);
+  assert.equal(e.events.filter((event) => event === 'window:show').length, 1);
+});
+
+test('closing during startup cancels automatic presentation and a pending restore', async () => {
+  const e = await setup({ finishStartup: false });
+  const restoring = e.api.restoreWindow();
+  await new Promise(setImmediate);
+  e.api.requestMainWindowClose();
+  e.win.emit('ready-to-show');
+  e.mounted();
+  await restoring;
+  assert.equal(e.win.isVisible(), false);
+  assert.equal(e.events.includes('window:show'), false);
 });

@@ -16,7 +16,10 @@ const slice = (start, end) => {
   return compile(source.slice(from, to));
 };
 const listCode = slice('const marketplaceRefreshes =', 'const downloadMarketplacePackage =');
-const fallbackCode = slice('const fetchMarketplaceSourceCatalog =', 'const getComparableVersion =');
+const fallbackCode = slice(
+  'const fetchMarketplaceSourceCatalog =',
+  'const hydrateMarketplacePlugins =',
+);
 const textCode = slice('const fetchMarketplaceText =', 'const fetchMarketplaceIndex =');
 const create = (code, name, deps) =>
   new Function(...Object.keys(deps), `${code}; return ${name};`)(...Object.values(deps));
@@ -115,6 +118,14 @@ test('source fetch failure preserves previous plugins and successful timestamp',
     fetchMarketplaceIndex: async () => {
       throw new Error('offline');
     },
+    classifyNetworkError: () => ({
+      category: 'offline',
+      categoryLabel: '网络未连接',
+      title: 'offline',
+      hint: '',
+      rawMessage: 'offline',
+      failedAt: now,
+    }),
   });
   const previous = [
     { id: 'old', sourceId: 'official' },

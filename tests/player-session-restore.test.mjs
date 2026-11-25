@@ -166,6 +166,7 @@ function ipcFixture() {
     },
   };
   const { registerPlayerIpc } = compile('../src/main/ipc/player.ts', {
+    './dialogHost': {},
     './registry': { ipcRegistry: { registerHandler: (key, fn) => handlers.set(key, fn) } },
     electron: { app: { getPath: () => '/tmp' }, dialog: {} },
     '../player': { restartPlayer: async () => ref.current },
@@ -173,6 +174,7 @@ function ipcFixture() {
     '../player/audioEffectCommand': {},
     '../player/dspProviderRegistry': { DspProviderRegistry: class {} },
     '../player/session': host,
+    '../player/embeddedMetadata': { registerEmbeddedCoverProtocol() {} },
     '../logger': { warn() {} },
   });
   registerPlayerIpc(ref);
@@ -306,6 +308,7 @@ test('real player-store init restores the transient queue before publishing meta
     './lyric': { useLyricStore: () => lyric },
     './setting': { useSettingStore: () => settings },
     './toast': { useToastStore: () => manager },
+    './historyStore': { useHistoryStore: () => ({ addListenTime: async () => {} }) },
     './user': { useUserStore: () => ({}) },
     '@/utils/logger': { info: noop, warn: noop, error: noop },
     '@/utils/player': { PlayerEngine: Engine },
@@ -313,6 +316,7 @@ test('real player-store init restores the transient queue before publishing meta
       createPlaybackClock: () => () => ({ positionMs: 0 }),
       matchesPendingSeekTarget: () => true,
     },
+    '../../shared/playerSession': contract,
     '../../shared/latestRequestQueue': { createLatestRequestQueue: () => ({ enqueue: noop }) },
     '../../shared/playbackQueueDecision': {},
     '../../shared/audioEffectSupport': { spatialAudioEffectOptions: () => null },
@@ -324,13 +328,20 @@ test('real player-store init restores the transient queue before publishing meta
     './player/playback': { createPlaybackManager: () => manager },
     './player/audio': { createAudioManager: () => manager },
     './player/resolver': { createResolver: () => manager },
+    './songQualityAccess': { useSongQualityAccessStore: () => ({}) },
     './player/history': { createHistoryManager: () => manager },
     './player/listeningTime': {
       createListeningTimeManager: () => ({ flush: async () => {}, resetPosition: noop }),
     },
+    './player/listenHistory': {
+      createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
+    },
     './player/device': { createDeviceManager: () => manager },
     './player/spatialAudioSupport': { createSpatialAudioSupport: () => manager },
     './player/progressStatus': { shouldShowPlaybackBuffering: () => false },
+    './player/noticeToast': compile('../src/renderer/stores/player/noticeToast.ts', {
+      './noticeDetails': compile('../src/renderer/stores/player/noticeDetails.ts'),
+    }),
     './player/events': { createPlayerEventBus: () => manager },
     './player/utils': {
       normalizeEffect: () => 'none',
@@ -391,4 +402,20 @@ test('real player-store init restores the transient queue before publishing meta
   } finally {
     scope.stop();
   }
+});
+
+test('renderer reload restores the MV runtime source and badge state without changing song identity', () => {
+  const { session, transport, cache, owner } = fixture();
+  session.player.currentResolvedSourceKind = 'mv';
+  session.player.currentResolvedAudioQuality = null;
+  session.player.currentResolvedAudioLoudness = null;
+  session.player.currentAudioUrl = 'https://mv.test/official.mp4';
+  session.player.currentPlaybackSource = { url: session.player.currentAudioUrl };
+  cache.sync(session, owner, transport);
+  const fresh = defaults.createPlayerState();
+  assert.equal(renderer.restorePlayerSession(fresh, cache.get(owner, transport)), true);
+  assert.equal(fresh.currentResolvedSourceKind, 'mv');
+  assert.equal(fresh.currentResolvedAudioQuality, null);
+  assert.equal(fresh.currentTrackId, song.id);
+  assert.equal(fresh.currentPlaybackSource.url, 'https://mv.test/official.mp4');
 });

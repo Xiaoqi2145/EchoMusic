@@ -17,7 +17,12 @@ import type {
   MiniPlayerPlaybackPayload,
   MiniPlayerQueuePayload,
 } from '../../shared/miniPlayer';
-import { normalizeLyricLinePayload as normalizeSharedLyricLinePayload } from '../../shared/lyrics';
+import {
+  getLyricLinesIdentity,
+  normalizeLyricLinePayload as normalizeSharedLyricLinePayload,
+} from '../../shared/lyrics';
+import { resolveCoverLyricColor } from '../../shared/lyricColor';
+import { normalizeMiniLyricStyle } from '../../shared/miniPlayer';
 
 const MINI_PLAYER_PROGRESS_SYNC_INTERVAL_MS = 120;
 // 歌词面板未展开时使用较低的同步频率，减少 IPC 开销
@@ -213,19 +218,28 @@ const queuePayloadKey = (payload: MiniPlayerQueuePayload | null | undefined): st
   ].join('|');
 };
 
-const lyricLinesPayloadKey = (payload: MiniPlayerLyricPayload): string =>
-  JSON.stringify({
-    trackId: payload.trackId,
-    lines: payload.lines,
-    wantTranslation: payload.wantTranslation,
-    wantRomanization: payload.wantRomanization,
-    showRomanizationAsRuby: payload.showRomanizationAsRuby,
-    textConversionMode: payload.textConversionMode,
-    hasTranslation: payload.hasTranslation,
-    hasRomanization: payload.hasRomanization,
-    isLoading: payload.isLoading,
-    tips: payload.tips,
-  });
+// 轻量签名替代全量 JSON.stringify：行数组以引用身份去重（O(1)），
+// 避免每次同步对全部歌词行做全量序列化。lines 本身是 normalize 后的新数组
+// 无稳定引用，因此需基于上游 displayLines 构造
+const lyricLinesPayloadKey = (
+  payload: MiniPlayerLyricPayload,
+  sourceLines: readonly unknown[],
+  displayRevision: number,
+): string =>
+  [
+    payload.trackId ?? '',
+    getLyricLinesIdentity(sourceLines),
+    sourceLines.length,
+    displayRevision,
+    payload.wantTranslation,
+    payload.wantRomanization,
+    payload.showRomanizationAsRuby,
+    payload.textConversionMode,
+    payload.hasTranslation,
+    payload.hasRomanization,
+    payload.isLoading,
+    payload.tips,
+  ].join('\u001f');
 
 const executeMiniPlayerCommand = (command: MiniPlayerCommand) => {
   if (typeof command === 'string') {
@@ -391,7 +405,7 @@ export const initMiniPlayerSync = async () => {
 
   const syncLyricLinesSnapshot = () => {
     const lyric = buildLyricPayload();
-    const nextLinesKey = lyricLinesPayloadKey(lyric);
+    const nextLinesKey = lyricLinesPayloadKey(lyric, displayLines.value, displayRevision.value);
     const nextStateKey = JSON.stringify({
       currentIndex: lyric.currentIndex,
       timeOffset: lyric.timeOffset,
@@ -416,12 +430,37 @@ export const initMiniPlayerSync = async () => {
   };
 
   const syncAppearanceSnapshot = () => {
+    const coverLyricColor =
+      themeStore.coverColorReady &&
+      (settingStore.miniLyricFollowCoverColor || settingStore.miniLyricUnplayedFollowCoverColor)
+        ? resolveCoverLyricColor(
+            themeStore.coverColor,
+            themeStore.isDark ? 'dark' : 'light',
+            themeStore.accentSurfaces,
+          )
+        : undefined;
     window.electron.miniPlayer?.syncSnapshot({
       appearance: {
         isDark: themeStore.isDark,
         colors: themeStore.cssTokens,
         floatingSurfaceFrosted: themeStore.floatingSurfaceFrosted,
         accentColor: themeStore.accentColor,
+        lyricPlayedColor:
+          (settingStore.miniLyricFollowCoverColor ? coverLyricColor : undefined) ||
+          settingStore.miniLyricPlayedColor ||
+          undefined,
+        lyricUnplayedColor:
+          (settingStore.miniLyricUnplayedFollowCoverColor ? coverLyricColor : undefined) ||
+          settingStore.miniLyricUnplayedColor ||
+          undefined,
+        lyricStyle: normalizeMiniLyricStyle({
+          fontSize: settingStore.miniLyricFontSize,
+          secondaryFontSize: settingStore.miniLyricSecondaryFontSize,
+          fontWeight: settingStore.miniLyricFontWeight,
+          alignment: settingStore.miniLyricAlignment,
+          lineGap: settingStore.miniLyricLineGap,
+          backgroundBlur: settingStore.miniLyricBackgroundBlur,
+        }),
         fontFamily: settingStore.buildGlobalFontFamily(),
       },
     });
@@ -514,6 +553,18 @@ export const initMiniPlayerSync = async () => {
         () => themeStore.floatingSurfaceFrosted,
         () => themeStore.accentMode,
         () => themeStore.customColor,
+        () => themeStore.coverColor,
+        () => themeStore.coverColorReady,
+        () => settingStore.miniLyricFollowCoverColor,
+        () => settingStore.miniLyricPlayedColor,
+        () => settingStore.miniLyricUnplayedFollowCoverColor,
+        () => settingStore.miniLyricUnplayedColor,
+        () => settingStore.miniLyricFontSize,
+        () => settingStore.miniLyricSecondaryFontSize,
+        () => settingStore.miniLyricFontWeight,
+        () => settingStore.miniLyricAlignment,
+        () => settingStore.miniLyricLineGap,
+        () => settingStore.miniLyricBackgroundBlur,
       ],
       syncAppearanceSnapshot,
       { immediate: true },

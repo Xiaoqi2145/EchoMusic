@@ -1,3 +1,4 @@
+import * as throttling from '../src/main/windowBackgroundThrottling.ts';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
@@ -18,6 +19,7 @@ const compiled = {
   mode: compile('../src/main/window/mode.ts'),
   modeController: compile('../src/main/window/modeController.ts'),
   fullscreen: compile('../src/main/window/fullscreen.ts'),
+  startup: compile('../src/main/window/startup.ts'),
   background: compile('../src/main/macBackgroundMode.ts'),
   app: compile('../src/shared/app.ts'),
   zoom: compile('../src/shared/windowZoom.ts'),
@@ -52,6 +54,7 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
   const app = Object.assign(new EventEmitter(), {
     isPackaged: true,
     setLoginItemSettings: noop,
+    focus: noop,
     quit: () => app.emit('before-quit'),
     dock: { hide: noop, show: () => dockShow() },
   });
@@ -59,14 +62,19 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
     constructor(options) {
       super();
       this.options = options;
+      this.throttled = options.webPreferences.backgroundThrottling;
       this.bounds = { x: 0, y: 0, ...options };
       this.visible = false;
       this.focused = false;
       this.destroyed = false;
       this.webContents = Object.assign(new EventEmitter(), {
+        mainFrame: {},
         isDestroyed: () => this.destroyed,
         send: noop,
         setWindowOpenHandler: noop,
+        setBackgroundThrottling: (value) => {
+          this.throttled = value;
+        },
       });
       windows.push(this);
     }
@@ -133,9 +141,12 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
   };
   const registry = { ipcRegistry: { registerListener: noop, registerHandler: noop } };
   const mocks = {
+    '../windowBackgroundThrottling': throttling,
+    './windowBackgroundThrottling': throttling,
     'node:os': { release: () => '25.0.0' },
     path: { join },
     electron: {
+      ipcMain: new EventEmitter(),
       app,
       BrowserWindow: FakeWindow,
       nativeTheme: new EventEmitter(),
@@ -165,6 +176,14 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
     '../diagnostics/memory': { logMainMemory: async () => {} },
     '../windowSizing': { resolveMainWindowPlacement: () => ({ bounds: saved.windowState }) },
     '../../shared/windowing': { isWaylandWindowingBackend: () => false },
+    // devTools 仅提供调试端口常量与归一化，本测试不涉及，给默认值桩
+    '../../shared/devTools': {
+      DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
+      MIN_DEVTOOLS_DEBUG_PORT: 1024,
+      MAX_DEVTOOLS_DEBUG_PORT: 65535,
+      normalizeDevToolsDebugPort: (value) => Number(value) || 9223,
+      parseDevToolsDebugPort: () => null,
+    },
     './state': { trackMainWindowState: () => ({ flush: noop, dispose: noop }) },
     './pointer': { installWindowPointerEvents: noop },
     './windowsComposition': {},
@@ -205,6 +224,7 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
   mocks['../../shared/windowZoom'] = evaluate(compiled.zoom);
   mocks['../shared/miniPlayer'] = evaluate(compiled.miniDimensions);
   mocks['./fullscreen'] = evaluate(compiled.fullscreen);
+  mocks['./startup'] = evaluate(compiled.startup);
   const mode = evaluate(compiled.mode);
   mocks['./mode'] = mocks['./window/mode'] = mode;
   const background = evaluate(compiled.background);
@@ -215,7 +235,10 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
   mocks['../miniPlayer'] = miniApi;
   const modeController = evaluate(compiled.modeController);
   const main = await mainApi.createWindow();
-  main.emit('ready-to-show');
+  mocks.electron.ipcMain.emit('main-window:page-mounted', {
+    sender: main.webContents,
+    senderFrame: main.webContents.mainFrame,
+  });
   events.length = 0;
   return {
     mainApi,
@@ -242,6 +265,25 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
     },
   };
 }
+
+test('mini and main switch throttling independently across mode changes', async () => {
+  const e = await setup();
+  assert.equal(e.main.throttled, false);
+  await e.miniApi.showMiniPlayerWindow();
+  const mini = e.miniApi.getMiniPlayerWindow();
+  assert.equal(e.main.throttled, true);
+  assert.equal(mini.throttled, false);
+  mini.emit('blur');
+  assert.equal(mini.throttled, false);
+  mini.hide();
+  assert.equal(mini.throttled, true);
+  mini.showInactive();
+  assert.equal(mini.throttled, false);
+  await e.miniApi.toggleMiniPlayerWindow();
+  await settle();
+  assert.equal(mini.isDestroyed(), true);
+  assert.equal(e.main.throttled, false);
+});
 
 test('two mini toggles while restoring the Dock return to the main window', async () => {
   const e = await setup();

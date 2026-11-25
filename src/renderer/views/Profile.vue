@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import Tooltip from '@/components/ui/Tooltip.vue';
+import { vTooltip } from '@/components/ui/tooltip';
+import { watchUserSession } from '@/utils/watchUserSession';
+
 import RollingNumber from '@/components/ui/RollingNumber.vue';
 
 defineOptions({ name: 'profile' });
@@ -10,11 +12,12 @@ import { useSettingStore } from '@/stores/setting';
 import { useUserStore } from '@/stores/user';
 import { useLoginDeviceStore, type LoginDeviceSession } from '@/stores/loginDevices';
 import Button from '@/components/ui/Button.vue';
-import Badge from '@/components/ui/Badge.vue';
+import Tag from '@/components/ui/Tag.vue';
 import CustomTabBar from '@/components/ui/CustomTabBar.vue';
 import DatePicker from '@/components/ui/DatePicker.vue';
 import Dialog from '@/components/ui/Dialog.vue';
 import Drawer from '@/components/ui/Drawer.vue';
+import DrawerHeader from '@/components/ui/DrawerHeader.vue';
 import Input from '@/components/ui/Input.vue';
 import Popover from '@/components/ui/Popover.vue';
 import Select from '@/components/ui/Select.vue';
@@ -22,8 +25,13 @@ import Textarea from '@/components/ui/Textarea.vue';
 import ContentBlacklistDialog from '@/components/profile/ContentBlacklistDialog.vue';
 import ListeningPreferencesDialog from '@/components/profile/ListeningPreferencesDialog.vue';
 import LogoutConfirmDialog from '@/components/profile/LogoutConfirmDialog.vue';
+import AccountSwitcherDialog from '@/components/profile/AccountSwitcherDialog.vue';
 
 import Avatar from '@/components/ui/Avatar.vue';
+import UserAvatar from '@/components/profile/UserAvatar.vue';
+import UserIdentityBadges from '@/components/profile/UserIdentityBadges.vue';
+import UserIdentitySummary from '@/components/profile/UserIdentitySummary.vue';
+import { getAccountIdentity, getUserIdentity, type UserIdentityBadge } from '@/utils/userIdentity';
 
 import logger from '@/utils/logger';
 import { useToastStore } from '@/stores/toast';
@@ -54,27 +62,21 @@ import {
   iconDiamond,
   iconSmartphone,
   iconUser,
-  iconX,
+  iconUsers,
 } from '@/icons';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
+import {
+  getAccountVipStatus,
+  getPrimaryVipBadge,
+  type AccountVipInfo as VipInfoState,
+  type VipProduct as VipLevelInfo,
+} from '@/utils/accountVip';
 import { formatBirthdayForInput } from '../../shared/birthday';
 import {
   formatAccountAge,
   formatListeningDuration,
   getGradeProgress,
 } from '../../shared/profileStats';
-
-interface VipLevelInfo {
-  product_type?: string;
-  is_vip?: number;
-  vip_begin_time?: string | number;
-  vip_end_time?: string | number;
-}
-
-interface VipInfoState {
-  busi_vip?: VipLevelInfo[];
-  [key: string]: unknown;
-}
 
 interface DetailState {
   gender?: number;
@@ -85,9 +87,9 @@ interface ProfileMembershipCard {
   label: string;
   vip: VipLevelInfo | undefined;
   icon: typeof iconDiamond;
-  kind: 'music' | 'concept';
-  claimed: boolean;
-  claimTarget: 'tvip' | 'svip';
+  kind: 'super' | 'deluxe' | 'music' | 'concept';
+  claimed?: boolean;
+  claimTarget?: 'tvip' | 'svip';
 }
 
 const router = useRouter();
@@ -100,6 +102,7 @@ const userInfo = computed(() => userStore.info);
 const isLoading = ref(false);
 const showContentBlacklist = ref(false);
 const showListeningPreferences = ref(false);
+const showAccountSwitcher = ref(false);
 const showDeviceManager = ref(false);
 const showKickConfirm = ref(false);
 const pendingKickDevice = ref<LoginDeviceSession | null>(null);
@@ -155,6 +158,9 @@ interface SocialUser {
   canMessage: boolean;
   nickname: string;
   avatar: string;
+  identityIcon: string;
+  identityLabel: string;
+  badges: UserIdentityBadge[];
   description: string;
   meta: string;
   friendAction: 'follow' | 'unfollow' | '';
@@ -192,7 +198,9 @@ const detail = computed<DetailState>(
 const vipInfo = computed<VipInfoState>(
   () => (userInfo.value?.extendsInfo?.vip as VipInfoState | undefined) || {},
 );
-const busiVip = computed<VipLevelInfo[]>(() => vipInfo.value?.busi_vip || []);
+const vipStatus = computed(() => getAccountVipStatus(vipInfo.value));
+const primaryVipBadge = computed(() => getPrimaryVipBadge(vipStatus.value));
+const userIdentity = computed(() => getAccountIdentity(userInfo.value));
 const visitorCount = computed(() => {
   const value = detail.value.hvisitors ?? 0;
   const count = Number(value);
@@ -343,6 +351,7 @@ const resetProfileState = () => {
   showLogoutConfirm.value = false;
   showContentBlacklist.value = false;
   showListeningPreferences.value = false;
+  showAccountSwitcher.value = false;
   Object.assign(profileForm, {
     nickname: '',
     sex: 2,
@@ -353,16 +362,38 @@ const resetProfileState = () => {
   });
 };
 
-const tvip = computed(() => busiVip.value.find((v) => v.product_type === 'tvip' && v.is_vip === 1));
-const svip = computed(() => busiVip.value.find((v) => v.product_type === 'svip' && v.is_vip === 1));
+const tvip = computed(() => vipStatus.value.musicVip);
+const svip = computed(() => vipStatus.value.conceptVip);
+const superVip = computed(() => vipStatus.value.superVip);
+const deluxeVip = computed(() => vipStatus.value.deluxeVip);
+const superVipMembership = computed<VipLevelInfo | undefined>(() =>
+  superVip.value
+    ? {
+        vip_begin_time: vipInfo.value.su_vip_begin_time,
+        vip_end_time: vipInfo.value.su_vip_end_time,
+      }
+    : undefined,
+);
+const deluxeVipMembership = computed<VipLevelInfo | undefined>(() =>
+  deluxeVip.value
+    ? {
+        vip_begin_time: vipInfo.value.vip_begin_time,
+        vip_end_time: vipInfo.value.vip_end_time,
+      }
+    : undefined,
+);
 const membershipCards = computed<ProfileMembershipCard[]>(() => [
   {
-    label: '畅听会员',
-    vip: tvip.value,
-    icon: iconHeadphones,
-    kind: 'music',
-    claimed: userStore.isTvipClaimedToday,
-    claimTarget: 'tvip',
+    label: '超级VIP',
+    vip: superVipMembership.value,
+    icon: iconDiamond,
+    kind: 'super',
+  },
+  {
+    label: '豪华VIP',
+    vip: deluxeVipMembership.value,
+    icon: iconDiamond,
+    kind: 'deluxe',
   },
   {
     label: '概念会员',
@@ -371,6 +402,14 @@ const membershipCards = computed<ProfileMembershipCard[]>(() => [
     kind: 'concept',
     claimed: userStore.isSvipClaimedToday,
     claimTarget: 'svip',
+  },
+  {
+    label: '畅听会员',
+    vip: tvip.value,
+    icon: iconDiamond,
+    kind: 'music',
+    claimed: userStore.isTvipClaimedToday,
+    claimTarget: 'tvip',
   },
 ]);
 
@@ -818,7 +857,10 @@ const mapSocialUser = (item: unknown, index: number, tab: SocialTabKey): SocialU
       'author_id',
     ]),
   );
-  if (tab === 'follow' && userId === '0') return null;
+  const singerId = readSocialText(pickFromRecords(nested, ['singerid', 'singer_id']));
+  // 合并关注列表包含没有酷狗用户账号的歌手，仍是有效关注，不能丢弃。
+  const isArtistOnly = userId === '0' && /^[1-9]\d*$/.test(singerId);
+  if (tab === 'follow' && userId === '0' && !isArtistOnly) return null;
   const nickname =
     readSocialText(
       pickFromRecords(nested, [
@@ -889,15 +931,25 @@ const mapSocialUser = (item: unknown, index: number, tab: SocialTabKey): SocialU
       : tab === 'fans' && isFriend === '0'
         ? 'follow'
         : '';
-  const rawId = userId || `row-${tab}-${index}`;
+  const rawId = isArtistOnly ? `singer:${singerId}` : userId || `row-${tab}-${index}`;
+  const identity = getUserIdentity(
+    {
+      ...Object.assign({}, ...nested.slice().reverse()),
+      ...(isArtistOnly ? { singer_status: 1 } : {}),
+    },
+    true,
+  );
 
   const mapped: SocialUser = {
     key: rawId,
     userId,
-    canMessage: Boolean(userId && String(userStore.info?.userid ?? '') !== userId),
+    canMessage: canFollow,
     nickname,
     avatar,
-    description,
+    identityIcon: identity.avatarIcon,
+    identityLabel: identity.avatarLabel,
+    badges: identity.badges,
+    description: description || (isArtistOnly ? '歌手' : ''),
     meta: relationText,
     friendAction,
     raw: item,
@@ -1018,7 +1070,6 @@ const toggleSocialFollow = async (item: SocialUser) => {
 
   const isCurrent = captureProfileScope();
   const following = item.friendAction === 'follow';
-  let pendingReleased = false;
   socialFollowPending.add(item.userId);
   try {
     let alreadyFollowed = false;
@@ -1068,8 +1119,8 @@ const toggleSocialFollow = async (item: SocialUser) => {
       socialUsers[tab] = applyConfirmedFollow(socialUsers[tab], tab, change);
     }
     item.friendAction = following ? 'unfollow' : 'follow';
-    socialFollowPending.delete(item.userId);
-    pendingReleased = true;
+    // pending 覆盖「写入 + 随后的列表刷新」整段流程：刷新期间提前释放会让用户
+    // 再次点击时发起第二次相反写入，最终状态取决于响应顺序。
     if (alreadyFollowed) toastStore.info('已关注该用户');
     else toastStore.success(following ? '关注成功' : '已取消关注');
     const refreshed = await Promise.all(
@@ -1087,7 +1138,7 @@ const toggleSocialFollow = async (item: SocialUser) => {
       getSocialErrorMessage(error, following ? '关注失败，请稍后重试' : '取消关注失败，请稍后重试'),
     );
   } finally {
-    if (isCurrent() && !pendingReleased) socialFollowPending.delete(item.userId);
+    if (isCurrent()) socialFollowPending.delete(item.userId);
   }
 };
 
@@ -1422,11 +1473,11 @@ const handleLogout = () => {
   showLogoutConfirm.value = true;
 };
 
-const confirmLogout = () => {
+const confirmLogout = (keepAccount: boolean) => {
   showLogoutConfirm.value = false;
   loginDeviceStore.reset();
-  userStore.logout();
-  router.push('/main/home');
+  userStore.logout({ keepAccount });
+  router.push('/main');
 };
 
 const openDeviceManager = async () => {
@@ -1459,15 +1510,8 @@ const confirmKickDevice = async () => {
 
 const showLogoutConfirm = ref(false);
 
-const profileSessionSources = [
-  () => userStore.isLoggedIn,
-  () => userStore.accountRevision,
-  () => userStore.info?.userid,
-  () => userStore.info?.userId,
-  () => userStore.info?.token,
-];
-watch(profileSessionSources, resetProfileState, { flush: 'sync' });
-watch(profileSessionSources, () => void loadData());
+watchUserSession(userStore, resetProfileState, { flush: 'sync' });
+watchUserSession(userStore, () => void loadData());
 watch(
   socialDrawerOpen,
   (open) => {
@@ -1491,12 +1535,22 @@ onUnmounted(() => {
             <!-- 1. Header -->
             <header class="profile-page-header">
               <h1 class="text-[20px] font-semibold tracking-tight">个人中心</h1>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center justify-end gap-2">
                 <Button
                   variant="unstyled"
-                  size="none"
+                  size="icon"
+                  @click="showAccountSwitcher = true"
+                  class="action-icon flex items-center justify-center border border-[var(--control-border)] text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main transition-all active:scale-90"
+                  tooltip="切换账号"
+                  aria-label="切换账号"
+                >
+                  <Icon :icon="iconUsers" width="20" height="20" />
+                </Button>
+                <Button
+                  variant="unstyled"
+                  size="icon"
                   @click="openProfileEditor"
-                  class="action-icon w-9 h-9 flex items-center justify-center border border-[var(--control-border)] text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main transition-all active:scale-90"
+                  class="action-icon flex items-center justify-center border border-[var(--control-border)] text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main transition-all active:scale-90"
                   tooltip="编辑个人资料"
                   aria-label="编辑个人资料"
                 >
@@ -1504,9 +1558,9 @@ onUnmounted(() => {
                 </Button>
                 <Button
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   @click="showListeningPreferences = true"
-                  class="action-icon w-9 h-9 flex items-center justify-center border border-[var(--control-border)] text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main transition-all active:scale-90"
+                  class="action-icon flex items-center justify-center border border-[var(--control-border)] text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main transition-all active:scale-90"
                   tooltip="听歌偏好"
                   aria-label="听歌偏好"
                 >
@@ -1514,9 +1568,9 @@ onUnmounted(() => {
                 </Button>
                 <Button
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   @click="openDeviceManager"
-                  class="action-icon w-9 h-9 flex items-center justify-center border border-[var(--control-border)] text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main transition-all active:scale-90"
+                  class="action-icon flex items-center justify-center border border-[var(--control-border)] text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main transition-all active:scale-90"
                   tooltip="登录设备"
                   aria-label="登录设备"
                 >
@@ -1524,9 +1578,9 @@ onUnmounted(() => {
                 </Button>
                 <Button
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   @click="handleLogout"
-                  class="action-icon w-9 h-9 flex items-center justify-center border border-[var(--control-border)] hover:bg-red-500/10 hover:text-red-500 transition-all active:scale-90"
+                  class="action-icon flex items-center justify-center border border-[var(--control-border)] hover:bg-red-500/10 hover:text-red-500 transition-all active:scale-90"
                   tooltip="退出登录"
                   aria-label="退出登录"
                 >
@@ -1538,28 +1592,31 @@ onUnmounted(() => {
             <section class="profile-overview" aria-label="个人资料">
               <div class="profile-overview-main">
                 <div class="profile-identity">
-                  <Tooltip content="修改头像">
-                    <template #trigger>
-                      <button
-                        type="button"
-                        class="profile-avatar-button group relative rounded-full shrink-0 overflow-hidden"
-                        :disabled="isUploadingAvatar"
-                        aria-label="修改头像"
-                        @click="triggerAvatarPicker"
-                      >
-                        <Avatar :src="userInfo.pic" :size="56" class="rounded-full" />
-                        <span
-                          class="absolute inset-0 rounded-full flex items-center justify-center bg-black/45 text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity"
-                        >
-                          <span
-                            v-if="isUploadingAvatar"
-                            class="w-5 h-5 rounded-full border-2 border-white border-t-transparent animate-spin"
-                          ></span>
-                          <Icon v-else :icon="iconPencil" width="20" height="20" />
-                        </span>
-                      </button>
-                    </template>
-                  </Tooltip>
+                  <button
+                    v-tooltip="'修改头像'"
+                    type="button"
+                    class="profile-avatar-button group relative rounded-full shrink-0"
+                    :disabled="isUploadingAvatar"
+                    aria-label="修改头像"
+                    @click="triggerAvatarPicker"
+                  >
+                    <UserAvatar
+                      :src="userInfo.pic"
+                      :size="56"
+                      :identity-inset="3"
+                      :identity-icon="userIdentity.avatarIcon"
+                      :identity-label="userIdentity.avatarLabel"
+                    />
+                    <span
+                      class="absolute inset-0 rounded-full flex items-center justify-center bg-black/45 text-white opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity"
+                    >
+                      <span
+                        v-if="isUploadingAvatar"
+                        class="w-5 h-5 rounded-full border-2 border-white border-t-transparent animate-spin"
+                      ></span>
+                      <Icon v-else :icon="iconPencil" width="20" height="20" />
+                    </span>
+                  </button>
 
                   <input
                     ref="avatarInput"
@@ -1572,15 +1629,18 @@ onUnmounted(() => {
                     <div class="profile-name-line">
                       <h2>{{ userInfo.nickname }}</h2>
 
-                      <span v-if="tvip" class="profile-member-badge is-music">畅听</span>
-                      <span v-if="svip" class="profile-member-badge is-concept">概念</span>
+                      <span
+                        v-if="primaryVipBadge"
+                        class="profile-member-badge"
+                        :class="`is-${primaryVipBadge.kind}`"
+                        >{{ primaryVipBadge.label }}</span
+                      >
+                      <Tag v-if="ipLocation" tone="muted" aria-label="地域">{{ ipLocation }}</Tag>
                     </div>
                     <p v-if="detail.descri" class="profile-signature">{{ detail.descri }}</p>
                   </div>
                 </div>
-                <div class="profile-overview-meta">
-                  <Badge v-if="ipLocation" :count="ipLocation" tone="muted" class="badge-size-sm" />
-                </div>
+                <UserIdentitySummary :identity="userIdentity" class="profile-identity-labels" />
               </div>
               <div class="profile-stats">
                 <button
@@ -1635,28 +1695,45 @@ onUnmounted(() => {
             </section>
 
             <section class="profile-details" aria-label="账号概况">
-              <dl class="profile-account-summary" aria-label="账号档案">
-                <div>
-                  <dt>用户 ID</dt>
-                  <dd>{{ userInfo.userid }}</dd>
-                </div>
-                <div>
-                  <dt>性别</dt>
-                  <dd>{{ gender }}</dd>
-                </div>
-                <div>
-                  <dt>乐龄</dt>
-                  <dd>{{ formatAccountAge(detail.rtime) }}</dd>
-                </div>
-                <div>
-                  <dt>所在地区</dt>
-                  <dd>{{ location }}</dd>
-                </div>
-                <div>
-                  <dt>累计听歌</dt>
-                  <dd>{{ listeningDuration }}</dd>
-                </div>
-              </dl>
+              <div class="profile-account-summary" role="group" aria-label="账号档案">
+                <dl class="profile-account-basics">
+                  <div>
+                    <dt>用户 ID</dt>
+                    <dd>{{ userInfo.userid }}</dd>
+                  </div>
+                  <div>
+                    <dt>性别</dt>
+                    <dd>{{ gender }}</dd>
+                  </div>
+                  <div class="profile-account-location">
+                    <dt>所在地区</dt>
+                    <dd>{{ location }}</dd>
+                  </div>
+                </dl>
+                <dl class="profile-account-times">
+                  <div>
+                    <dt>乐龄</dt>
+                    <dd>{{ formatAccountAge(detail.rtime) }}</dd>
+                  </div>
+                  <div>
+                    <dt>累计听歌</dt>
+                    <dd>{{ listeningDuration }}</dd>
+                  </div>
+                </dl>
+                <dl
+                  v-if="userIdentity.studentSchool || userIdentity.studentExpireTime"
+                  class="profile-account-student"
+                >
+                  <div v-if="userIdentity.studentSchool">
+                    <dt>学生学校</dt>
+                    <dd>{{ userIdentity.studentSchool }}</dd>
+                  </div>
+                  <div v-if="userIdentity.studentExpireTime">
+                    <dt>学生认证到期</dt>
+                    <dd>{{ userIdentity.studentExpireTime }}</dd>
+                  </div>
+                </dl>
+              </div>
               <section class="profile-memberships" aria-label="会员状态">
                 <article
                   v-for="membership in membershipCards"
@@ -1668,7 +1745,9 @@ onUnmounted(() => {
                       settingStore.vipClaimEnabled && !membership.vip && !membership.claimed,
                   }"
                   @click="
-                    settingStore.vipClaimEnabled && handleClaimMembership(membership.claimTarget)
+                    settingStore.vipClaimEnabled &&
+                    membership.claimTarget &&
+                    handleClaimMembership(membership.claimTarget)
                   "
                 >
                   <span class="profile-membership-icon" :class="`is-${membership.kind}`"
@@ -1677,7 +1756,7 @@ onUnmounted(() => {
                   <div class="profile-membership-copy">
                     <h4>{{ membership.label }}</h4>
                     <div v-if="membership.vip" class="profile-expiry">
-                      <span>{{ getVipExpireText(membership.vip) }}</span>
+                      <span>{{ getVipExpireText(membership.vip) || '已开通' }}</span>
                       <Popover
                         trigger="hover"
                         side="top"
@@ -1736,7 +1815,7 @@ onUnmounted(() => {
         <span class="text-[16px] font-bold">请先登录以查看个人中心</span>
         <Button
           variant="primary"
-          size="sm"
+          size="default"
           @click="router.push('/login')"
           class="mt-6 rounded-full not-italic"
           >立即登录</Button
@@ -1745,6 +1824,7 @@ onUnmounted(() => {
     </div>
 
     <LogoutConfirmDialog v-model:open="showLogoutConfirm" @confirm="confirmLogout" />
+    <AccountSwitcherDialog v-model:open="showAccountSwitcher" />
 
     <Dialog
       v-model:open="showProfileEditor"
@@ -1821,14 +1901,14 @@ onUnmounted(() => {
       <template #footer>
         <Button
           variant="outline"
-          size="sm"
+          size="default"
           :disabled="isSavingProfile"
           @click="showProfileEditor = false"
           >取消</Button
         >
         <Button
           variant="primary"
-          size="sm"
+          size="default"
           :loading="isSavingProfile"
           :disabled="profileSignatureOverLimit"
           @click="saveProfile"
@@ -1845,58 +1925,48 @@ onUnmounted(() => {
 
     <Drawer
       v-model:open="socialDrawerOpen"
+      :title="socialChatTarget?.nickname || activeSocialTabMeta.label"
       overlayClass="profile-social-drawer-overlay"
       panelClass="profile-social-drawer"
     >
       <div class="profile-social-shell">
-        <header class="profile-social-header">
-          <Button
-            v-if="socialChatTarget"
-            variant="unstyled"
-            size="none"
-            class="action-icon profile-social-icon-btn"
-            tooltip="返回列表"
-            aria-label="返回列表"
-            @click="closeSocialChat"
-          >
-            <Icon :icon="iconChevronLeft" width="18" height="18" />
-          </Button>
-          <div class="profile-social-title">
-            <span class="profile-social-kicker">{{
-              socialChatTarget ? '私信会话' : '个人互动'
-            }}</span>
-            <h2>{{ socialChatTarget?.nickname || activeSocialTabMeta.label }}</h2>
-          </div>
-          <div class="profile-social-header-actions">
-            <Button
-              v-if="!socialChatTarget"
+        <DrawerHeader class="profile-social-header" @close="socialDrawerOpen = false">
+          <template v-if="socialChatTarget" #leading
+            ><Button
               variant="unstyled"
-              size="none"
+              size="icon"
+              class="action-icon profile-social-icon-btn"
+              tooltip="返回列表"
+              aria-label="返回列表"
+              @click="closeSocialChat"
+              ><Icon :icon="iconChevronLeft" width="18" height="18" /></Button
+          ></template>
+          <template #title
+            ><div class="profile-social-title">
+              <h2>{{ socialChatTarget?.nickname || activeSocialTabMeta.label }}</h2>
+            </div></template
+          >
+          <template #description
+            ><span class="profile-social-kicker">{{
+              socialChatTarget ? '私信会话' : '个人互动'
+            }}</span></template
+          >
+          <template v-if="!socialChatTarget" #actions
+            ><Button
+              variant="unstyled"
+              size="icon"
               class="action-icon profile-social-icon-btn"
               tooltip="刷新列表"
               aria-label="刷新列表"
               :disabled="isSocialBusy"
               @click="refreshSocialList"
-            >
-              <Icon
+              ><Icon
                 :icon="iconRefreshCw"
                 width="16"
                 height="16"
-                :class="isSocialBusy ? 'animate-spin' : ''"
-              />
-            </Button>
-            <Button
-              variant="unstyled"
-              size="none"
-              class="action-icon profile-social-icon-btn"
-              tooltip="关闭"
-              aria-label="关闭"
-              @click="socialDrawerOpen = false"
-            >
-              <Icon :icon="iconX" width="17" height="17" />
-            </Button>
-          </div>
-        </header>
+                :class="isSocialBusy ? 'animate-spin' : ''" /></Button
+          ></template>
+        </DrawerHeader>
 
         <template v-if="!socialChatTarget">
           <CustomTabBar
@@ -1915,27 +1985,36 @@ onUnmounted(() => {
               class="profile-social-state"
             >
               <p>{{ socialError[activeSocialTab] }}</p>
-              <Button variant="outline" size="xs" @click="refreshSocialList">重试</Button>
+              <Button variant="outline" size="default" @click="refreshSocialList">重试</Button>
             </div>
             <div v-else-if="activeSocialUsers.length === 0" class="profile-social-state">
               {{ activeSocialTabMeta.empty }}
             </div>
             <div v-else class="profile-social-users">
               <div v-for="item in activeSocialUsers" :key="item.key" class="profile-social-user">
-                <Avatar :src="item.avatar" class="profile-social-avatar" />
+                <UserAvatar
+                  :src="item.avatar"
+                  :size="42"
+                  class="profile-social-avatar"
+                  :identity-icon="item.identityIcon"
+                  :identity-label="item.identityLabel"
+                />
                 <div class="profile-social-user-main">
                   <div class="profile-social-user-line">
                     <strong>{{ item.nickname }}</strong>
-                    <span v-if="item.meta">{{ item.meta }}</span>
+                    <span v-if="item.meta && item.meta !== '歌手'">{{ item.meta }}</span>
                   </div>
-                  <p>{{ item.description || `ID ${item.userId || '-'}` }}</p>
+                  <UserIdentityBadges :badges="item.badges" class="profile-social-labels" />
+                  <p v-if="item.description !== '歌手'">
+                    {{ item.description || `ID ${item.userId || '-'}` }}
+                  </p>
                 </div>
                 <div class="profile-social-user-actions">
                   <Button
                     v-if="item.friendAction"
                     type="button"
                     :variant="item.friendAction === 'follow' ? 'primary' : 'secondary'"
-                    size="xs"
+                    size="default"
                     class="profile-social-follow-btn"
                     :class="{ 'is-unfollow': item.friendAction === 'unfollow' }"
                     :loading="socialFollowPending.has(item.userId)"
@@ -1953,7 +2032,7 @@ onUnmounted(() => {
                   </Button>
                   <Button
                     variant="secondary"
-                    size="xs"
+                    size="default"
                     class="profile-social-message-btn"
                     :disabled="!item.canMessage"
                     @click="openSocialChat(item)"
@@ -2017,7 +2096,7 @@ onUnmounted(() => {
             <Button
               type="submit"
               variant="primary"
-              size="xs"
+              size="default"
               class="profile-chat-send"
               :loading="socialChatSending"
               :disabled="socialChatDraftOverLimit || !socialChatDraft.trim() || socialChatSending"
@@ -2113,13 +2192,13 @@ onUnmounted(() => {
       <template #footer>
         <Button
           variant="outline"
-          size="sm"
+          size="default"
           :loading="gradeLoading"
           :disabled="gradeLoading"
           @click="openGradeDetail"
           >刷新进度</Button
         >
-        <Button size="sm" @click="showGradeDetail = false">继续听歌</Button>
+        <Button size="default" @click="showGradeDetail = false">继续听歌</Button>
       </template>
     </Dialog>
 
@@ -2136,8 +2215,8 @@ onUnmounted(() => {
           </div>
           <Button
             variant="unstyled"
-            size="none"
-            class="action-icon w-8 h-8 flex items-center justify-center text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main"
+            size="icon"
+            class="action-icon flex items-center justify-center text-[var(--icon-main)] hover:bg-[var(--control-hover-bg)] hover:text-text-main"
             tooltip="刷新登录设备"
             aria-label="刷新登录设备"
             :disabled="loginDeviceStore.loading"
@@ -2187,15 +2266,12 @@ onUnmounted(() => {
             <div class="flex-1 min-w-0">
               <div class="flex items-center gap-2 min-w-0">
                 <span class="text-[13px] font-black truncate">{{ device.title }}</span>
-                <span
-                  v-if="device.isCurrent"
-                  class="px-1.5 py-0.5 rounded-md bg-primary/12 text-primary-text text-[10px] font-black shrink-0"
-                  >本机</span
-                >
-                <span
+                <Tag v-if="device.isCurrent" tone="accent" class="shrink-0">本机</Tag>
+                <Tag
                   v-if="device.isNew && !device.isCurrent"
-                  class="px-1.5 py-0.5 rounded-md bg-green-500/12 text-green-500 text-[10px] font-black shrink-0"
-                  >新设备</span
+                  color="var(--state-success)"
+                  class="shrink-0"
+                  >新设备</Tag
                 >
               </div>
               <p class="text-[11px] text-text-secondary font-bold truncate">
@@ -2208,7 +2284,7 @@ onUnmounted(() => {
             <Button
               v-if="!device.isCurrent"
               variant="danger"
-              size="xs"
+              size="default"
               :disabled="!device.canKick"
               :loading="loginDeviceStore.kickingId === device.id"
               class="shrink-0"
@@ -2227,10 +2303,10 @@ onUnmounted(() => {
       :description="`移除“${pendingKickDevice?.title || '该设备'}”后，该设备需要重新登录。`"
     >
       <template #footer>
-        <Button variant="outline" size="sm" @click="showKickConfirm = false">取消</Button>
+        <Button variant="outline" size="default" @click="showKickConfirm = false">取消</Button>
         <Button
           variant="danger"
-          size="sm"
+          size="default"
           :loading="
             Boolean(pendingKickDevice && loginDeviceStore.kickingId === pendingKickDevice.id)
           "
@@ -2265,7 +2341,7 @@ onUnmounted(() => {
 }
 .profile-overview-main {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 24px;
   padding: 18px 20px;
@@ -2278,6 +2354,9 @@ onUnmounted(() => {
   flex: 1;
 }
 .profile-avatar-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 0;
   border: 1px solid transparent;
   cursor: pointer;
@@ -2287,7 +2366,19 @@ onUnmounted(() => {
   outline-offset: 4px;
 }
 .profile-identity-copy {
+  display: grid;
+  gap: 8px;
+  flex: 1;
   min-width: 0;
+}
+.profile-identity-labels {
+  justify-content: flex-end;
+  align-self: flex-start;
+  flex: 0 1 auto;
+  max-width: 60%;
+}
+.profile-social-labels {
+  margin-top: 6px;
 }
 .profile-name-line {
   display: flex;
@@ -2303,7 +2394,6 @@ onUnmounted(() => {
   margin-right: 4px;
 }
 .profile-signature {
-  margin-top: 8px;
   font-size: 13px;
   line-height: 1.6;
   color: var(--color-text-secondary);
@@ -2312,10 +2402,6 @@ onUnmounted(() => {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-}
-.profile-overview-meta {
-  flex: none;
-  align-self: flex-start;
 }
 .profile-stats {
   display: grid;
@@ -2378,29 +2464,40 @@ onUnmounted(() => {
 }
 .profile-details {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(240px, 1fr);
-  gap: 32px;
+  grid-template-columns: minmax(0, 1fr);
+  container: profile-details / inline-size;
+  gap: 24px;
   padding: 24px;
   border-radius: var(--radius-card);
   background: var(--content-panel-bg);
 }
 .profile-account-summary {
   display: grid;
-  align-content: start;
-  gap: 18px;
-  margin: 0;
+  gap: 24px;
   min-width: 0;
   font-size: 13px;
   line-height: 1.5;
 }
-.profile-account-summary > div {
+.profile-account-summary dl {
   display: grid;
-  grid-template-columns: 80px minmax(0, 1fr);
-  align-items: baseline;
-  gap: 20px;
+  align-content: start;
+  gap: 18px 24px;
+  min-width: 0;
+  margin: 0;
+}
+.profile-account-basics,
+.profile-account-times,
+.profile-account-student {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.profile-account-summary dl > div {
+  display: grid;
+  align-content: start;
+  gap: 8px;
   min-width: 0;
 }
 .profile-account-summary dt {
+  font-size: 12px;
   color: var(--color-text-secondary);
 }
 .profile-account-summary dd {
@@ -2411,20 +2508,25 @@ onUnmounted(() => {
 }
 .profile-memberships {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: repeat(2, minmax(0, 1fr));
-  padding-left: 32px;
-  border-left: 1px solid var(--border-subtle);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding-top: 20px;
+  border-top: 1px solid var(--border-subtle);
 }
 .profile-membership {
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding-block: 12px;
+  gap: 12px;
+  padding-inline: 20px;
   min-width: 0;
 }
+.profile-membership:first-child {
+  padding-left: 0;
+}
+.profile-membership:last-child {
+  padding-right: 0;
+}
 .profile-membership + .profile-membership {
-  border-top: 1px solid var(--border-subtle);
+  border-left: 1px solid var(--border-subtle);
 }
 .profile-membership-icon {
   display: grid;
@@ -2434,11 +2536,17 @@ onUnmounted(() => {
   height: 32px;
   color: var(--icon-main);
 }
-.profile-membership.is-active .is-music {
+.profile-membership-icon.is-music {
   color: color-mix(in srgb, var(--state-success) 68%, var(--color-text-main));
 }
-.profile-membership.is-active .is-concept {
-  color: color-mix(in srgb, var(--state-warning) 68%, var(--color-text-main));
+.profile-membership-icon.is-concept {
+  color: color-mix(in srgb, #8b5cf6 68%, var(--color-text-main));
+}
+.profile-membership-icon.is-super {
+  color: color-mix(in srgb, #f97316 68%, var(--color-text-main));
+}
+.profile-membership-icon.is-deluxe {
+  color: color-mix(in srgb, #e8a317 68%, var(--color-text-main));
 }
 .profile-membership.is-claimable {
   cursor: pointer;
@@ -2469,6 +2577,9 @@ onUnmounted(() => {
   line-height: 1.5;
   color: var(--color-text-secondary);
   text-align: left;
+}
+.profile-expiry > span {
+  overflow-wrap: anywhere;
 }
 .profile-expiry-info {
   display: inline-flex;
@@ -2501,22 +2612,45 @@ onUnmounted(() => {
 .profile-expiry-details dd {
   font-weight: 500;
 }
-@media (max-width: 700px) {
-  .profile-details {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 18px;
+@container profile-details (max-width: 680px) {
+  .profile-membership {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding-inline: 16px;
   }
+  .profile-membership-icon {
+    width: 24px;
+    height: 24px;
+  }
+}
+@container profile-details (max-width: 440px) {
+  .profile-account-basics,
+  .profile-account-times,
+  .profile-account-student,
   .profile-memberships {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-rows: none;
-    padding: 16px 0 0;
+  }
+  .profile-account-location {
+    grid-column: 1 / -1;
+  }
+  .profile-membership {
+    flex-direction: row;
+    gap: 8px;
+    padding-block: 12px;
+  }
+  .profile-membership:nth-child(odd) {
     border-left: 0;
+    padding-left: 0;
+  }
+  .profile-membership:nth-child(n + 3) {
     border-top: 1px solid var(--border-subtle);
   }
-  .profile-membership + .profile-membership {
-    border-top: 0;
-    border-left: 1px solid var(--border-subtle);
-    padding-left: 20px;
+}
+@container profile-details (max-width: 360px) {
+  .profile-account-times,
+  .profile-account-student {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 600px) {
@@ -2528,9 +2662,9 @@ onUnmounted(() => {
     margin-bottom: 20px;
   }
   .profile-overview-main {
-    flex-wrap: nowrap;
+    flex-direction: column;
     padding: 16px;
-    gap: 20px;
+    gap: 12px;
   }
   .profile-identity {
     flex: 1;
@@ -2538,6 +2672,11 @@ onUnmounted(() => {
   }
   .profile-name-line h2 {
     font-size: 18px;
+  }
+  .profile-identity-labels {
+    order: -1;
+    align-self: stretch;
+    max-width: none;
   }
   .profile-stats {
     padding: 14px 8px;
@@ -2549,16 +2688,6 @@ onUnmounted(() => {
   }
   .profile-details {
     padding: 16px;
-  }
-}
-@media (max-width: 440px) {
-  .profile-memberships {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .profile-membership + .profile-membership {
-    padding-left: 0;
-    border-left: 0;
-    border-top: 1px solid var(--border-subtle);
   }
 }
 :global(.profile-social-drawer-overlay) {
@@ -2588,11 +2717,6 @@ onUnmounted(() => {
   flex-direction: column;
 }
 .profile-social-header {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 12px;
-  padding: 16px 16px 12px;
   border-bottom: 1px solid var(--border-subtle);
 }
 .profile-social-title {
@@ -2615,16 +2739,8 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.profile-social-header-actions {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 8px;
-}
 .profile-social-icon-btn {
   display: inline-flex;
-  width: 32px;
-  height: 32px;
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-control);
@@ -2724,9 +2840,7 @@ onUnmounted(() => {
 }
 .profile-social-follow-btn {
   width: 96px;
-  height: 32px;
   flex-shrink: 0;
-  padding: 0 10px;
   border-radius: var(--radius-control);
   font-weight: 700;
   white-space: nowrap;
@@ -3088,16 +3202,6 @@ onUnmounted(() => {
 .dialog-content.profile-editor-dialog {
   width: min(520px, 92vw);
   max-height: min(760px, calc(100vh - 100px));
-}
-
-.profile-editor-dialog .profile-editor-field .relative > input,
-.profile-editor-dialog .echo-select-trigger {
-  height: 44px;
-  min-height: 44px;
-  border-color: var(--control-border);
-  border-radius: var(--radius-control);
-  padding-left: 14px;
-  font-size: 13px;
 }
 
 .profile-editor-dialog .profile-editor-select,

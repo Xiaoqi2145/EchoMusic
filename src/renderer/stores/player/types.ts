@@ -23,7 +23,7 @@ export type PlaybackSource = {
   audioTrackId?: number | null;
 };
 
-export type PlaybackSourceKind = 'catalog' | 'cloud' | 'plugin';
+export type PlaybackSourceKind = 'catalog' | 'cloud' | 'plugin' | 'mv';
 
 export type PlaybackIntentPhase = 'idle' | 'loading' | 'ready' | 'failed';
 
@@ -65,4 +65,7 @@ export type ResolvedAudioSource = {
   loudness: TrackLoudness | null;
   sourceKind?: PlaybackSourceKind;
   noticeCode?: string;
+  /** Cause of a rejected requested quality, even when a lower-quality source is available. */
+  qualityFailureReason?: string;
+  failureReason?: string;
 };

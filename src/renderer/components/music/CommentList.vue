@@ -12,7 +12,7 @@ import { mapCommentItem } from '@/utils/mappers';
 import { enrichCommentsWithYoungVip } from '@/utils/commentVipCache';
 import { useToastStore } from '@/stores/toast';
 import { useUserStore } from '@/stores/user';
-import { captureUserSession } from '@/utils/userSession';
+import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import { toRecord } from '../../../shared/object';
 import {
   groupCommentRelations,
@@ -206,13 +206,23 @@ const rootKey = (comment: Comment) =>
     comment.code ?? '',
     comment.mixSongId ?? '',
   ]);
-const isRootAvailable = (comment: Comment) =>
-  props.comments.some((item) => rootKey(contextRoot(item)) === rootKey(comment));
-const isVisibleComment = (comment: Comment) =>
-  props.comments.some((item) => rootKey(item) === rootKey(comment)) ||
-  Array.from(floorStates.values()).some((state) =>
-    state.replies.some((item) => rootKey(item) === rootKey(comment)),
+// 评论 key 索引：watch(comments) 时一次性构建，isRootAvailable/isVisibleComment 改查表，
+// 消除模板渲染路径（如每条评论的删除按钮判定）对 props.comments 的 O(n²) 序列化扫描。
+// commentRootKeysById 只保存根评论 key，供 isRootAvailable 判定；
+// commentVisibleKeys 保存 props.comments 中每一项的原始 key（含回复项），供 isVisibleComment 判定。
+let commentRootKeysById = new Map<string, Set<string>>();
+let commentVisibleKeys = new Set<string>();
+const isRootAvailable = (comment: Comment) => {
+  const root = contextRoot(comment);
+  return commentRootKeysById.get(String(root.id))?.has(rootKey(comment)) ?? false;
+};
+const isVisibleComment = (comment: Comment) => {
+  const key = rootKey(comment);
+  if (commentVisibleKeys.has(key)) return true;
+  return Array.from(floorStates.values()).some((state) =>
+    state.replies.some((item) => rootKey(item) === key),
   );
+};
 let generation = 0;
 let disposed = false;
 const refreshTimers = new Set<number>();
@@ -237,10 +247,7 @@ watch(
     () => props.resourceType,
     () => props.resourceId,
     () => props.fallbackMixSongId,
-    () => userStore.isLoggedIn,
-    () => userStore.accountRevision,
-    () => userStore.info?.userid ?? userStore.info?.userId,
-    () => userStore.info?.token,
+    ...userSessionSources(userStore),
   ],
   invalidate,
   { flush: 'sync' },
@@ -249,12 +256,17 @@ watch(
   () => props.comments,
   () => {
     const roots = new Map<string, Set<string>>();
+    const visibleKeys = new Set<string>();
     for (const comment of props.comments) {
+      visibleKeys.add(rootKey(comment));
       const root = contextRoot(comment);
       const keys = roots.get(String(root.id)) ?? new Set<string>();
       keys.add(rootKey(root));
       roots.set(String(root.id), keys);
     }
+    // 同步刷新索引，供 isRootAvailable/isVisibleComment 查表
+    commentRootKeysById = roots;
+    commentVisibleKeys = visibleKeys;
     for (const [id, state] of floorStates) {
       if (!roots.has(String(id)) || (state.rootKey && !roots.get(String(id))?.has(state.rootKey))) {
         floorStates.delete(id);
@@ -270,7 +282,7 @@ watch(
       replyBusy.value = false;
     }
   },
-  { flush: 'sync' },
+  { flush: 'sync', immediate: true },
 );
 onBeforeUnmount(() => {
   disposed = true;
@@ -588,7 +600,7 @@ const handleDeleteComment = async (comment: Comment) => {
               <template #trigger>
                 <Button
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   type="button"
                   class="action-icon comment-delete"
                   :disabled="isDeletingComment(comment)"
@@ -702,7 +714,7 @@ const handleDeleteComment = async (comment: Comment) => {
                     <template #trigger>
                       <Button
                         variant="unstyled"
-                        size="none"
+                        size="icon"
                         type="button"
                         class="action-icon floor-target-delete"
                         :disabled="isDeletingComment(reply)"
@@ -748,7 +760,7 @@ const handleDeleteComment = async (comment: Comment) => {
             <div v-if="canLoadMoreFloor(comment)" class="comment-floor-more">
               <Button
                 variant="unstyled"
-                size="none"
+                size="default"
                 type="button"
                 class="comment-floor-more-btn"
                 @click="loadMoreFloor(comment)"
@@ -876,7 +888,7 @@ const handleDeleteComment = async (comment: Comment) => {
 .comment-avatar-frame {
   width: 100%;
   height: 100%;
-  border-radius: var(--radius-card);
+  border-radius: 50%;
   overflow: hidden;
   background: color-mix(in srgb, var(--color-primary) 12%, transparent);
   display: flex;
@@ -1008,17 +1020,6 @@ const handleDeleteComment = async (comment: Comment) => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0;
-}
-
-.comment-delete {
-  width: 24px;
-  height: 24px;
-}
-
-.floor-target-delete {
-  width: 20px;
-  height: 20px;
 }
 
 .comment-delete:hover,
@@ -1055,10 +1056,6 @@ const handleDeleteComment = async (comment: Comment) => {
   width: 30px;
   height: 30px;
   flex-shrink: 0;
-}
-
-.comment-floor-reply-avatar .comment-avatar-frame {
-  border-radius: 50%;
 }
 
 .comment-floor-reply-avatar .comment-avatar-fallback {
@@ -1149,7 +1146,6 @@ const handleDeleteComment = async (comment: Comment) => {
   font-size: 12px;
   font-weight: 600;
   color: var(--color-primary-text);
-  padding: 4px 12px;
   border-radius: var(--radius-control);
   transition: background 0.2s ease;
 }

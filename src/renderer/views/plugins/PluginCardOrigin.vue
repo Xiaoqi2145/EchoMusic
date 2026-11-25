@@ -7,11 +7,9 @@ defineProps<{ id: string; sourceName: string }>();
 
 <template>
   <div class="plugin-card-origin">
-    <Tooltip :content="id" overflow-only>
-      <template #trigger>
-        <div class="plugin-card-id">ID: {{ id }}</div>
-      </template>
-    </Tooltip>
+    <Tooltip :content="`ID: ${id}`"
+      ><div class="plugin-card-id">ID: {{ id }}</div></Tooltip
+    >
     <PluginSourceInfo :name="sourceName" />
   </div>
 </template>

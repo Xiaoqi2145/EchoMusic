@@ -332,8 +332,7 @@ const startLoginVerification = async () => {
   try {
     awaitKugouLoginVerification();
     const currentRoute = router.currentRoute.value;
-    const from =
-      currentRoute.name === 'login' ? '/main/home' : currentRoute.fullPath || '/main/home';
+    const from = currentRoute.name === 'login' ? '/main' : currentRoute.fullPath || '/main';
     await router.push({
       name: 'login',
       query: { from },
@@ -548,7 +547,7 @@ onBeforeUnmount(resetTencentCaptcha);
           v-model="smsCode"
           type="text"
           placeholder="验证码"
-          input-class="text-center tracking-[4px] pr-6"
+          input-class="text-center tracking-[4px]"
           :show-clear="false"
           @keyup.enter="submitSmsCode"
         />

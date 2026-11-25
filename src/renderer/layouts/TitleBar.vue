@@ -21,16 +21,10 @@ import { extractHotCategories } from '@/views/search/searchHelpers';
 import type { SearchHotCategory } from '@/views/search/types';
 import { getSearchSuggest, getSearchDefault, getSearchHot } from '@/api/search';
 import { useSettingStore } from '@/stores/setting';
-import {
-  dismissTaskEntry,
-  getTaskStatusLabel,
-  isManuallyDismissibleTask,
-  taskPanelEntries,
-  taskPanelOpen,
-} from '@/plugins/taskPanel';
+import { taskPanelEntries, taskPanelOpen } from '@/plugins/taskPanel';
 import Button from '@/components/ui/Button.vue';
 import RefreshIcon from '@/components/ui/RefreshIcon.vue';
-import Dialog from '@/components/ui/Dialog.vue';
+import TaskPanelDialog from '@/components/tasks/TaskPanelDialog.vue';
 import {
   iconChevronLeft,
   iconChevronRight,
@@ -41,6 +35,7 @@ import {
   iconHeadphones,
   iconPlugin,
   iconVinyl,
+  iconMusicDiscount,
 } from '@/icons';
 
 const route = useRoute();
@@ -106,6 +101,8 @@ const placedActions = computed(() =>
 );
 const toolbarActions = computed(() => placedActions.value.toolbar);
 const toolbarActionsRef = ref<HTMLElement | null>(null);
+const titlebarToolsRef = ref<HTMLElement | null>(null);
+const windowDividerRef = ref<HTMLElement | null>(null);
 const saveToolbarOrder = (keys: string[]) => {
   settingStore.titlebarLayout = reorderTitlebarLayout(
     settingStore.titlebarLayout,
@@ -129,11 +126,32 @@ const updateToolbarCapacity = () => {
   // Reserve the search/navigation width, window controls, More, divider and a drag area.
   // Measure fixed space only, so moving overflow items cannot cause resize oscillation.
   const navigationWidth = parseFloat(getComputedStyle(navigationRef.value).flexBasis) || 350;
+  const outerWidth = (element: HTMLElement | null) => {
+    if (!element?.offsetWidth) return 0;
+    const elementStyle = getComputedStyle(element);
+    return (
+      element.offsetWidth +
+      (parseFloat(elementStyle.marginLeft) || 0) +
+      (parseFloat(elementStyle.marginRight) || 0)
+    );
+  };
   const fixedWidth =
-    navigationWidth + (windowActionsRef.value?.offsetWidth ?? 0) + 34 + 12 + 4 + 64;
-  toolbarCapacity.value = Math.max(0, Math.floor((available - fixedWidth) / 38));
+    navigationWidth +
+    outerWidth(windowActionsRef.value) +
+    outerWidth(titlebarToolsRef.value) +
+    outerWidth(windowDividerRef.value) +
+    64;
+  const actionSize = parseFloat(style.getPropertyValue('--button-height')) || 36;
+  const actionGap = parseFloat(style.getPropertyValue('--titlebar-action-gap')) || 0;
+  toolbarCapacity.value = Math.max(
+    0,
+    Math.floor((available - fixedWidth + actionGap) / (actionSize + actionGap)),
+  );
 };
-useResizeObserver([titlebarRef, windowActionsRef], updateToolbarCapacity);
+useResizeObserver(
+  [titlebarRef, windowActionsRef, titlebarToolsRef, windowDividerRef],
+  updateToolbarCapacity,
+);
 const builtinDisposers: (() => void)[] = [];
 const builtinApi = createTitlebarApi(
   null,
@@ -158,6 +176,16 @@ const registerBuiltinActions = () => {
     defaultPlacement: 'toolbar',
     order: 20,
     onClick: toggleTaskPanel,
+  });
+  builtinApi.register({
+    id: 'free-listen',
+    title: '免费听',
+    icon: iconMusicDiscount,
+    defaultPlacement: 'more',
+    order: 25,
+    onClick: async () => {
+      await router.push({ name: 'free-listen' });
+    },
   });
   builtinApi.register({
     id: 'listen-together',
@@ -188,12 +216,6 @@ const registerBuiltinActions = () => {
       await router.push({ name: 'plugin-management' });
     },
   });
-};
-
-// 进度条宽度钳制在 [0, 100]，防止插件注册的任务传入越界 percent
-const clampPercent = (percent: number | undefined): number => {
-  if (typeof percent !== 'number' || Number.isNaN(percent)) return 0;
-  return Math.min(100, Math.max(0, percent));
 };
 
 const updateNavState = () => {
@@ -590,7 +612,7 @@ onUnmounted(() => {
     >
       <Button
         variant="unstyled"
-        size="none"
+        size="icon"
         @click="goBack"
         class="action-icon titlebar-icon-action nav-btn group icon-action"
         :disabled="!canGoBack"
@@ -600,7 +622,7 @@ onUnmounted(() => {
       </Button>
       <Button
         variant="unstyled"
-        size="none"
+        size="icon"
         @click="goForward"
         class="action-icon titlebar-icon-action nav-btn group icon-action"
         :disabled="!canGoForward"
@@ -610,7 +632,7 @@ onUnmounted(() => {
       </Button>
       <Button
         variant="unstyled"
-        size="none"
+        size="icon"
         @click="refresh"
         class="action-icon titlebar-icon-action nav-btn group icon-action"
         tooltip="刷新"
@@ -809,112 +831,21 @@ onUnmounted(() => {
     <!-- 2. 中间：拖拽区域 -->
     <div class="titlebar-drag-space flex-1 h-full"></div>
 
-    <div class="titlebar-tools no-drag">
+    <div ref="titlebarToolsRef" class="titlebar-tools no-drag">
       <TitleBarMoreMenu :items="managedActions" />
     </div>
-    <span class="titlebar-window-divider" aria-hidden="true"></span>
+    <span ref="windowDividerRef" class="titlebar-window-divider" aria-hidden="true"></span>
     <div ref="windowActionsRef" class="titlebar-window-actions">
       <WindowControls show-mini-player />
     </div>
   </header>
 
-  <!-- 任务中心弹窗 -->
-  <Dialog v-model:open="taskPanelOpen" content-class="task-panel-dialog" show-close>
-    <template #title>任务中心 </template>
-
-    <div
-      v-if="taskPanelEntries.length === 0"
-      class="py-2 text-[13px] text-text-secondary text-center"
-    >
-      空空如也~
-    </div>
-    <div v-else class="flex flex-col gap-3">
-      <div v-for="task in taskPanelEntries" :key="task.id" class="task-item">
-        <div class="task-item-header">
-          <div class="task-item-heading">
-            <span class="task-item-name">{{ task.name }}</span>
-            <span class="task-item-status">{{
-              task.progress?.label || getTaskStatusLabel(task.status)
-            }}</span>
-          </div>
-          <div
-            v-if="(task.actions && task.actions.length) || isManuallyDismissibleTask(task)"
-            class="task-item-actions"
-          >
-            <button
-              v-for="action in task.actions"
-              :key="action.id"
-              type="button"
-              class="task-text-action"
-              :class="{
-                'is-primary': action.variant === 'primary',
-                'soft-accent-action': action.variant === 'primary',
-                'soft-secondary-action': !['primary', 'danger'].includes(action.variant || ''),
-                'soft-danger-action': action.variant === 'danger',
-                'is-danger': action.variant === 'danger',
-              }"
-              :disabled="action.disabled"
-              @click="action.onClick()"
-            >
-              {{ action.label }}
-            </button>
-            <button
-              v-if="isManuallyDismissibleTask(task)"
-              type="button"
-              class="task-text-action soft-secondary-action"
-              @click="dismissTaskEntry(task.id, task.generation)"
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-        <div v-if="task.progress && task.progress.percent != null" class="task-item-progress">
-          <div
-            class="task-item-progress-bar"
-            :style="{ width: `${clampPercent(task.progress.percent)}%` }"
-          />
-        </div>
-        <div v-if="task.items?.length" class="task-item-details">
-          <div v-for="item in task.items" :key="item.id" class="task-detail-row">
-            <div class="task-detail-text">
-              <div class="task-detail-name">{{ item.name }}</div>
-              <div v-if="item.description" class="task-detail-description">
-                {{ item.description }}
-              </div>
-              <div v-if="item.error" class="task-detail-error">{{ item.error }}</div>
-            </div>
-            <span v-if="item.statusLabel" class="task-detail-description">{{
-              item.statusLabel
-            }}</span>
-            <button
-              v-for="action in item.actions"
-              :key="action.id"
-              type="button"
-              class="task-text-action"
-              :class="{
-                'is-primary': action.variant === 'primary',
-                'soft-accent-action': action.variant === 'primary',
-                'soft-secondary-action': !['primary', 'danger'].includes(action.variant || ''),
-                'soft-danger-action': action.variant === 'danger',
-                'is-danger': action.variant === 'danger',
-              }"
-              :disabled="action.disabled"
-              @click="action.onClick()"
-            >
-              {{ action.label }}
-            </button>
-          </div>
-        </div>
-        <div v-if="task.error" class="task-item-error">
-          <span class="task-item-error-text">{{ task.error }}</span>
-        </div>
-      </div>
-    </div>
-  </Dialog>
+  <TaskPanelDialog />
 </template>
 
 <style scoped>
 .title-bar {
+  --titlebar-action-gap: 4px;
   container-type: inline-size;
   container-name: main-titlebar;
   -webkit-app-region: drag;
@@ -941,8 +872,6 @@ onUnmounted(() => {
 
 .nav-btn {
   flex-shrink: 0;
-  width: 34px;
-  height: 34px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -979,7 +908,7 @@ onUnmounted(() => {
   width: 1px;
   height: 20px;
   flex-shrink: 0;
-  margin: 0 1.5px;
+  margin: 0 4px;
   background: color-mix(in srgb, var(--color-text-main) 24%, transparent);
   position: relative;
   z-index: 10;
@@ -990,7 +919,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   flex-shrink: 0;
-  gap: 4px;
+  gap: var(--titlebar-action-gap);
   position: relative;
   z-index: 10;
 }
@@ -1248,133 +1177,6 @@ onUnmounted(() => {
   font-size: 12px;
 }
 
-:global(.dialog-content.task-panel-dialog) {
-  width: 420px;
-  max-width: calc(100vw - 48px);
-}
-
-/* 任务项 */
-.task-item {
-  padding: 8px 0;
-}
-
-.task-item-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.task-item-heading {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  overflow-wrap: anywhere;
-}
-
-.task-item-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-text-main);
-  flex: 1;
-  min-width: 0;
-}
-
-.task-item-status {
-  font-size: 11px;
-  color: var(--color-text-secondary);
-  flex-shrink: 0;
-}
-
-.task-item-progress {
-  margin-top: 8px;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--control-muted-bg);
-  overflow: hidden;
-}
-
-.task-item-progress-bar {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--color-primary);
-  transition: width 0.3s ease;
-}
-
-.task-item-error {
-  margin-top: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.task-item-error-text {
-  font-size: 11px;
-  color: var(--color-danger, #ef4444);
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.task-item-details {
-  margin-top: 10px;
-  max-height: 260px;
-  overflow-y: auto;
-}
-.task-detail-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 0;
-  border-top: 1px solid var(--control-muted-bg);
-}
-.task-detail-text {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.task-detail-name {
-  font-size: 12px;
-  color: var(--color-text-main);
-}
-.task-detail-description {
-  font-size: 11px;
-  color: var(--color-text-secondary);
-}
-.task-detail-error {
-  font-size: 11px;
-  color: var(--color-danger, #ef4444);
-}
-.task-item-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 4px 12px;
-  max-width: 55%;
-}
-.task-text-action {
-  appearance: none;
-  border: 0;
-  padding: 4px 8px;
-  min-height: 28px;
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
-  border-radius: var(--radius-control);
-}
-.task-text-action:focus-visible {
-  outline: 2px solid var(--color-primary-text);
-  outline-offset: 3px;
-}
-.task-text-action:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
 @container main-titlebar (max-width: 520px) {
   .nav-btn {
     display: none;

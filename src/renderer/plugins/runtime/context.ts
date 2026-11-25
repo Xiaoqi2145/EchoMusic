@@ -18,7 +18,7 @@ import { usePlaylistStore } from '@/stores/playlist';
 import { useLyricStore } from '@/stores/lyric';
 import { useSettingStore } from '@/stores/setting';
 import { useThemeStore } from '@/stores/theme';
-import { executePluginCommand, registerPluginCommand } from '../registry';
+import { executePluginCommandFromPlugin, registerPluginCommand } from '../registry';
 import { createKugouApi, type PluginKugouApi } from '../kugou';
 import {
   createAppearanceApi,
@@ -49,6 +49,7 @@ import { createShortcutsApi } from './shortcuts';
 import { createStyleDisposer } from './styles';
 import { createThemeApi, type PluginThemeApi } from './theme';
 import { createPluginNetworkApi } from './network';
+import { createPluginResourceApi } from './resources';
 import { createPluginBackupsApi, type PluginBackupsApi } from './backups';
 import { createPluginGraphicsApi, type PluginGraphicsApi } from './graphics';
 import { createServerInterceptApi, type PluginServerInterceptApi } from './serverIntercept';
@@ -201,6 +202,7 @@ export const createPluginContext = (
     disposables.push(dispose);
     return dispose;
   };
+  const resourceApi = createPluginResourceApi(descriptor.id, addDisposable);
   let playerStore: ReturnType<typeof usePlayerStore> | null = null;
   let playlistStore: ReturnType<typeof usePlaylistStore> | null = null;
 
@@ -307,8 +309,11 @@ export const createPluginContext = (
       get: <T = unknown>(key: string) =>
         window.electron.plugins?.storage.get<T>(descriptor.id, key) ?? Promise.resolve(null),
       set: (key: string, value: unknown) =>
-        window.electron.plugins?.storage.set(descriptor.id, key, serializeForIpc(value)) ??
-        Promise.resolve(null),
+        window.electron.plugins?.storage.set(
+          descriptor.id,
+          key,
+          serializeForIpc(value, 'ctx.storage.set'),
+        ) ?? Promise.resolve(null),
       delete: (key: string) =>
         window.electron.plugins?.storage.delete(descriptor.id, key) ?? Promise.resolve(null),
     },
@@ -325,7 +330,7 @@ export const createPluginContext = (
         window.electron.plugins?.dialog.selectFiles(serializeForIpc(options) as typeof options) ??
         Promise.resolve({ canceled: true, paths: [] }),
     },
-    fs: createPluginFsApi(descriptor.id),
+    fs: createPluginFsApi(descriptor.id, resourceApi),
     process: createPluginProcessApi(descriptor.id),
     webServer: createPluginWebServerApi(
       descriptor,
@@ -357,7 +362,8 @@ export const createPluginContext = (
         });
         return addDisposable(dispose);
       },
-      execute: executePluginCommand,
+      // 优先按 (pluginId, id) 执行本插件命令；未注册时再回退到全局查找。
+      execute: (id, ...args) => executePluginCommandFromPlugin(descriptor.id, id, ...args),
     },
     shortcuts: createShortcutsApi(descriptor.id, addDisposable, runPluginCallback),
     css: {
@@ -371,7 +377,8 @@ export const createPluginContext = (
             () => getPlayerStore().currentTrackSnapshot,
             (track) =>
               runPluginCallback(descriptor.id, '播放曲目变化事件', () => handler(track), undefined),
-            { deep: true },
+            // currentTrackSnapshot 均为整体替换更新（见 stores/player/playback.ts），
+            // 无需 deep 遍历整首歌曲对象；deep 还会让嵌套元数据回写误触发切歌事件
           ),
         ),
       onPlaybackChange: (handler) =>
@@ -409,7 +416,7 @@ export const createPluginContext = (
       on: (event, handler) => registerPlayerEvent(event, handler),
     },
     dom: createDomApi(descriptor.id, addDisposable, runPluginCallback),
-    net: createPluginNetworkApi(descriptor, addDisposable),
+    net: createPluginNetworkApi(descriptor, addDisposable, resourceApi),
     server: createServerInterceptApi(descriptor, apiDeps),
     icons,
     tasks: createTaskApi(descriptor.id, apiDeps),

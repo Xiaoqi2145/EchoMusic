@@ -14,13 +14,11 @@ const player = usePlayerStore();
 interface Props {
   open?: boolean;
   side?: 'top' | 'bottom';
-  showArrow?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   open: undefined,
   side: 'top',
-  showArrow: true,
 });
 const emit = defineEmits<{ 'update:open': [open: boolean] }>();
 const internalOpen = ref(false);
@@ -103,12 +101,12 @@ const selectAction = (action: SleepTimerAction) => {
 
 <template>
   <Popover
-    :trigger="props.open === undefined ? 'hover' : 'click'"
+    :show-arrow="false"
+    trigger="click"
     :open="open"
     align="center"
     :side="props.side"
     :side-offset="8"
-    :show-arrow="props.showArrow"
     content-class="sleep-timer-popover"
     @update:open="syncSelection"
   >
@@ -119,6 +117,7 @@ const selectAction = (action: SleepTimerAction) => {
         type="button"
         class="playback-action sleep-timer-trigger relative p-2 transition-all hover:scale-110 active:scale-90"
         :class="{ 'is-active': active }"
+        :tooltip="triggerLabel"
         :aria-label="triggerLabel"
         :aria-expanded="open"
         aria-haspopup="dialog"
@@ -228,7 +227,7 @@ const selectAction = (action: SleepTimerAction) => {
                 @click="selectAction(option.value)"
               >
                 <Icon :icon="option.icon" width="18" height="18" />
-                <span class="flex-1 text-left">
+                <span class="min-w-0 flex-1 text-left">
                   <span class="block text-[12px] font-semibold">{{
                     sleepTimerActionLabels[option.value]
                   }}</span>
@@ -275,7 +274,7 @@ const selectAction = (action: SleepTimerAction) => {
           <Button
             v-if="active"
             variant="secondary"
-            size="sm"
+            size="default"
             type="button"
             class="shrink-0"
             @click="player.cancelSleepTimer"
@@ -283,7 +282,7 @@ const selectAction = (action: SleepTimerAction) => {
           >
           <Button
             variant="primary"
-            size="sm"
+            size="default"
             type="submit"
             :disabled="!valid || busy"
             :loading="busy"
@@ -343,15 +342,20 @@ const selectAction = (action: SleepTimerAction) => {
   padding-left: 22px;
   border-left: 1px solid var(--sleep-timer-divider);
 }
+/* Two-line choice cards size to their content rather than ordinary button height. */
 .sleep-timer-action {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
+  min-height: 60px;
   padding: 10px 12px;
   border: 1px solid var(--sleep-timer-border);
   border-radius: var(--radius-control);
   cursor: pointer;
+}
+.sleep-timer-action > svg {
+  flex-shrink: 0;
 }
 .sleep-timer-action:hover {
   background: var(--control-hover-bg);
@@ -420,7 +424,7 @@ const selectAction = (action: SleepTimerAction) => {
   min-height: 108px;
   margin: 0 0 16px;
   padding: 14px 8px;
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   background: var(--control-muted-bg);
 }
 .sleep-timer-status.is-active {
@@ -451,7 +455,7 @@ const selectAction = (action: SleepTimerAction) => {
   gap: 2px;
   padding: 10px 0;
   border: 1px solid var(--sleep-timer-border);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   transition:
     background 150ms,
     border-color 150ms;
@@ -464,7 +468,7 @@ const selectAction = (action: SleepTimerAction) => {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--sleep-timer-border);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   font-size: 12px;
   cursor: pointer;
 }
@@ -484,8 +488,10 @@ const selectAction = (action: SleepTimerAction) => {
   gap: 10px;
 }
 .sleep-timer-input-row input {
+  box-sizing: border-box;
+  height: var(--control-height-compact);
   width: 104px;
-  padding: 8px 12px;
+  padding: 0 10px;
   border: 1px solid var(--sleep-timer-border);
   border-radius: var(--radius-control);
   background: var(--control-muted-bg);
@@ -517,6 +523,7 @@ const selectAction = (action: SleepTimerAction) => {
 .dark .sleep-timer-preset,
 .dark .sleep-timer-custom,
 .dark .sleep-timer-input-row input {
+  box-sizing: border-box;
   border-color: var(--sleep-timer-border);
   background: color-mix(in srgb, var(--color-text-main) 3%, var(--color-bg-elevated));
 }

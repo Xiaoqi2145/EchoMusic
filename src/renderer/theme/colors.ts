@@ -25,14 +25,15 @@ export interface ResolvedThemeColors {
   floatingTone: string;
 }
 
-/** All theme providers enter through this resolver; no theme IDs or CSS selectors here. */
+/** Custom artwork can fix surface polarity independently of its chosen text color. */
 export function resolveThemeColors(
   appearance: AppThemeAppearance,
   requestedDark: boolean,
+  surfaceDark?: boolean,
 ): ResolvedThemeColors {
   const input = appearance.tokens;
   const text = input.text ?? neutralTokens(requestedDark).text;
-  const dark = usesLightForeground(text);
+  const dark = surfaceDark ?? usesLightForeground(text);
   const neutral = neutralTokens(dark);
   const tone = dark ? '#ffffff' : '#000000';
   const shell = appearance.background?.color ?? input.shell ?? neutral.shell;
@@ -74,10 +75,13 @@ export function resolveThemeColors(
 export function themeContentSurfaces(
   colors: ResolvedThemeColors,
   atmosphere?: { color: string; opacity: number },
+  panelOpacity: number = PANEL_MATERIAL.opacity,
+  artwork?: string,
 ): string[] {
   const { tokens, tone } = colors;
-  const panel = mixColor(tokens.shell, tokens.main, PANEL_MATERIAL.opacity / 100);
-  const bases = [panel, tokens.shell];
+  const backdrop = artwork ?? tokens.shell;
+  const panel = mixColor(backdrop, tokens.main, panelOpacity / 100);
+  const bases = [panel, backdrop];
   if (atmosphere)
     bases.push(...bases.map((base) => mixColor(base, atmosphere.color, atmosphere.opacity)));
   return bases.flatMap((base) => [base, mixColor(base, tone, 0.1)]);
@@ -104,13 +108,14 @@ export function surfaceAccentText(accent: string, background: string, card: stri
   return readableSurfaceText(accent, [background, card]);
 }
 
-/** The immersive player has a dark cover backdrop even when the app is light.
+/** 沉浸式歌词页的宿主配色。默认深色保持历史行为；浅色档由外观模式设置显式传入。
  * Keep host chrome local while floating panels retain their own readable palette. */
 export function lyricPageColorVariables(
   accent: string,
   background: string,
+  isDark = true,
 ): Record<string, string> {
-  const tokens = neutralTokens(true);
+  const tokens = neutralTokens(isDark);
   const surfaces = [background, mixColor(background, tokens.text, 0.1)];
   return {
     '--text-main': tokens.text,

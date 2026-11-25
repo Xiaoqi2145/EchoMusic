@@ -11,10 +11,12 @@ import {
 import { applyWindowBackground } from '@/utils/windowBackground';
 import { defineStore } from 'pinia';
 import { normalizeClosePreferences, type CloseBehavior, type ThemeMode } from '../../shared/app';
+import { DEFAULT_DEVTOOLS_DEBUG_PORT } from '../../shared/devTools';
 import type { RecognizeAudioSource } from '../../shared/recognize';
 import { normalizeLogSettings, type AppLogLevel, type LogSettings } from '../../shared/logging';
 import type { AudioQualityValue, OutputDeviceOption, OutputDeviceStatus } from '../types';
 import { buildFontFamily } from '../../shared/font';
+import { DEFAULT_MINI_LYRIC_STYLE } from '../../shared/miniPlayer';
 import {
   normalizeAudioEffectName,
   type DspProviderRecord,
@@ -61,7 +63,6 @@ export const DEFAULT_SHORTCUT_LABELS: Record<string, string> = {
   toggleFavorite: '⌘L',
   togglePlayMode: '⌘P',
   toggleMiniPlayer: '⌘I',
-  toggleWindow: '⌘W',
   toggleSidebar: '⌘B',
 };
 
@@ -109,6 +110,12 @@ const toImpulseResponseFilePayload = (file: SpatialAudioEffectEntry): SpatialAud
   impulseResponsePath: file.impulseResponsePath,
   vpfPath: file.vpfPath,
 });
+
+/** 歌词页外观模式的类型、纯解析函数与墨色锚点定义在 shared 纯模块，此处转发导出
+ * 便于 store 消费方沿用单一导入面（tests 直接 import shared 真实现）。 */
+import type { LyricPageAppearanceMode } from '../../shared/lyricPageAppearance';
+export type { LyricPageAppearanceMode };
+export { resolveLyricPageIsDark, LYRIC_PAGE_INK } from '../../shared/lyricPageAppearance';
 
 export const useSettingStore = defineStore('setting', {
   state: () => ({
@@ -166,13 +173,17 @@ export const useSettingStore = defineStore('setting', {
     lyricCollapseHideControls: false,
     lyricPageBackgroundBlur: false,
     lyricPageBackgroundRhythm: false,
+    /** 歌词页外观模式：深色 / 浅色 / 跟随主程序。默认深色保持历史沉浸体验。 */
+    lyricPageAppearanceMode: 'dark' as LyricPageAppearanceMode,
     lyricFilterEnabled: false,
     lyricFilterPattern: '',
     autoNext: false,
+    mvAudioFallbackEnabled: false,
     autoNextDelaySeconds: 3,
     autoNextMaxAttempts: 10,
     preventSleep: true,
     defaultAudioQuality: 'high' as AudioQualityValue,
+    viperQualityEnabled: false,
     compatibilityMode: true,
     globalShortcutsEnabled: false,
     shortcutConflictPromptEnabled: true,
@@ -235,6 +246,16 @@ export const useSettingStore = defineStore('setting', {
     // 字体设置
     globalFont: 'system-ui',
     lyricFont: 'follow',
+    miniLyricFollowCoverColor: false,
+    miniLyricPlayedColor: '',
+    miniLyricUnplayedFollowCoverColor: false,
+    miniLyricUnplayedColor: '',
+    miniLyricFontSize: DEFAULT_MINI_LYRIC_STYLE.fontSize,
+    miniLyricSecondaryFontSize: DEFAULT_MINI_LYRIC_STYLE.secondaryFontSize,
+    miniLyricFontWeight: DEFAULT_MINI_LYRIC_STYLE.fontWeight,
+    miniLyricAlignment: DEFAULT_MINI_LYRIC_STYLE.alignment,
+    miniLyricLineGap: DEFAULT_MINI_LYRIC_STYLE.lineGap,
+    miniLyricBackgroundBlur: DEFAULT_MINI_LYRIC_STYLE.backgroundBlur,
     // 输入设备（麦克风）
     inputDevice: 'default',
     recognizeAudioSource: 'system' as RecognizeAudioSource,
@@ -261,13 +282,15 @@ export const useSettingStore = defineStore('setting', {
     proxyRules: DEFAULT_NETWORK_SETTINGS.proxyRules,
     proxyUsername: DEFAULT_NETWORK_SETTINGS.proxyUsername,
     proxyBypassRules: DEFAULT_NETWORK_SETTINGS.proxyBypassRules,
+    userAgent: DEFAULT_NETWORK_SETTINGS.userAgent,
+    kugouUserAgent: DEFAULT_NETWORK_SETTINGS.kugouUserAgent,
+    playerUserAgent: DEFAULT_NETWORK_SETTINGS.playerUserAgent,
     kugouApiTimeoutSecs: DEFAULT_NETWORK_SETTINGS.kugouApiTimeoutSecs,
     playerNetworkTimeoutSecs: DEFAULT_NETWORK_SETTINGS.playerNetworkTimeoutSecs,
     // 播放卡死检测：播放中进度超过该秒数无推进则判定卡死并自动恢复（0=禁用）
     playbackStallTimeout: 8,
     // 同一首歌连续卡死的最大自动恢复次数，超过则回退到失败提示/自动下一首
     playbackStallMaxAttempts: 3,
-    viperTapeQualityEnabled: false,
     // 快进 / 快退步长（秒）
     seekForwardOffset: 5,
     seekBackwardOffset: 5,
@@ -275,6 +298,8 @@ export const useSettingStore = defineStore('setting', {
     lyricOffsetStep: 0.1,
     // DevTools 开关
     devToolsEnabled: false,
+    // 开发者模式 CDP 调试端口，重启后生效
+    devToolsDebugPort: DEFAULT_DEVTOOLS_DEBUG_PORT,
     // 每日 VIP 领取入口：默认隐藏，在关于页连续点击版本号 5 次开启。
     vipClaimEnabled: false,
   }),
@@ -532,6 +557,11 @@ export const useSettingStore = defineStore('setting', {
         window.electron.ipcRenderer.send('update-devtools-enabled', this.devToolsEnabled);
       }
     },
+    syncDevToolsDebugPort() {
+      if (window.electron?.ipcRenderer) {
+        window.electron.ipcRenderer.send('update-devtools-debug-port', this.devToolsDebugPort);
+      }
+    },
     getLogSettings(): LogSettings {
       return {
         level: this.logLevel,
@@ -582,6 +612,9 @@ export const useSettingStore = defineStore('setting', {
         proxyRules: this.proxyRules,
         proxyUsername: this.proxyUsername,
         proxyBypassRules: this.proxyBypassRules,
+        userAgent: this.userAgent,
+        kugouUserAgent: this.kugouUserAgent,
+        playerUserAgent: this.playerUserAgent,
         kugouApiTimeoutSecs: this.kugouApiTimeoutSecs,
         playerNetworkTimeoutSecs: this.playerNetworkTimeoutSecs,
       });
@@ -592,6 +625,9 @@ export const useSettingStore = defineStore('setting', {
       this.proxyRules = settings.proxyRules;
       this.proxyUsername = settings.proxyUsername;
       this.proxyBypassRules = settings.proxyBypassRules;
+      this.userAgent = settings.userAgent;
+      this.kugouUserAgent = settings.kugouUserAgent;
+      this.playerUserAgent = settings.playerUserAgent;
       this.kugouApiTimeoutSecs = settings.kugouApiTimeoutSecs;
       this.playerNetworkTimeoutSecs = settings.playerNetworkTimeoutSecs;
     },

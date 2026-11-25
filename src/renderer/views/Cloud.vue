@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { vTooltip } from '@/components/ui/tooltip';
+import { watchUserSession } from '@/utils/watchUserSession';
+
 import PageStickyHeader from '@/components/ui/PageStickyHeader.vue';
 defineOptions({ name: 'cloud' });
 import {
@@ -98,10 +101,9 @@ const isLoggedIn = computed(() => userStore.isLoggedIn);
 const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
 const displaySongCount = computed(() => totalSongCount.value || songs.value.length);
 const usedCapacity = computed(() => Math.max(0, cloudCapacity.value - cloudAvailable.value));
-const usageRatio = computed(() => {
-  if (cloudCapacity.value <= 0) return 0;
-  return Math.min(1, usedCapacity.value / cloudCapacity.value);
-});
+const usageRatio = computed(() =>
+  cloudCapacity.value > 0 ? Math.min(1, usedCapacity.value / cloudCapacity.value) : 0,
+);
 
 const cloudCoverUrl = computed(() => createThemedIconCoverUrl(themeStore.sourceColor, iconCloud));
 
@@ -481,12 +483,6 @@ const handleUploadOpenRequest = () => {
   showUploadDialog.value = true;
 };
 
-const sessionSources = [
-  () => userStore.isLoggedIn,
-  () => userStore.accountRevision,
-  () => userStore.info?.userid ?? userStore.info?.userId,
-  () => userStore.info?.token,
-];
 const invalidatePageOperations = () => {
   sessionGeneration.value++;
   dataGeneration++;
@@ -498,8 +494,8 @@ const invalidatePageOperations = () => {
   deletingCloudSong.value = false;
   showBatchDrawer.value = false;
 };
-watch(
-  sessionSources,
+watchUserSession(
+  userStore,
   () => {
     invalidatePageOperations();
     resetCloudState();
@@ -511,7 +507,7 @@ watch(
   },
   { flush: 'sync' },
 );
-watch(sessionSources, () => {
+watchUserSession(userStore, () => {
   if (active && isLoggedIn.value) void loadCloud();
 });
 
@@ -577,24 +573,34 @@ onBeforeUnmount(() => {
           title="音乐云盘"
           :coverUrl="cloudCoverUrl"
           :hasDetails="true"
+          distribute-details
           :expandedHeight="176"
           :collapsedHeight="56"
         >
           <template #details>
-            <div class="flex flex-col gap-2">
-              <div class="text-[13px] font-semibold text-text-secondary">
-                支持云端音乐浏览、播放与容量查看，随时畅听个人珍藏。
+            <div class="contents text-[12px] font-medium text-text-secondary">
+              <div class="inline-flex items-center gap-1.5">
+                <Icon :icon="iconPlay" width="12" height="12" />
+                <span>{{ displaySongCount }} 首歌曲</span>
               </div>
-              <div
-                class="flex flex-wrap items-center gap-x-3 gap-y-2 text-[11px] font-semibold text-text-secondary"
-              >
-                <div class="inline-flex items-center gap-1.5">
-                  <Icon :icon="iconPlay" width="12" height="12" />
-                  <span>{{ displaySongCount }}</span>
-                </div>
-                <div class="inline-flex items-center gap-1.5">
-                  <Icon :icon="iconCloud" width="12" height="12" />
+              <div class="cloud-capacity" v-tooltip="`可用 ${formatBytes(cloudAvailable)}`">
+                <div class="flex items-center justify-between gap-3 text-[11px] leading-4">
+                  <span>已用 {{ formatBytes(usedCapacity) }}</span>
                   <span>{{ formatBytes(cloudCapacity) }}</span>
+                </div>
+                <div
+                  class="cloud-capacity-track"
+                  role="progressbar"
+                  aria-label="云盘容量使用率"
+                  :aria-valuenow="Math.round(usageRatio * 100)"
+                  :aria-valuemin="0"
+                  :aria-valuemax="100"
+                  :aria-valuetext="`已用 ${formatBytes(usedCapacity)}，总容量 ${formatBytes(cloudCapacity)}，可用 ${formatBytes(cloudAvailable)}`"
+                >
+                  <div
+                    class="cloud-capacity-value"
+                    :style="{ width: `${usageRatio * 100}%` }"
+                  ></div>
                 </div>
               </div>
             </div>
@@ -611,17 +617,17 @@ onBeforeUnmount(() => {
           <template #collapsed-actions>
             <Button
               variant="unstyled"
-              size="none"
+              size="icon"
               @click="handlePlayAll"
-              class="action-icon p-2 hover:bg-[var(--control-hover-bg)] text-primary-text"
+              class="action-icon hover:bg-[var(--control-hover-bg)] text-primary-text"
             >
               <Icon :icon="iconPlay" width="20" height="20" />
             </Button>
             <Button
               variant="unstyled"
-              size="none"
+              size="icon"
               @click="openBatchDrawer"
-              class="action-icon p-2 hover:bg-[var(--control-hover-bg)] icon-action"
+              class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
             >
               <Icon :icon="iconList" width="18" height="18" />
             </Button>
@@ -638,26 +644,6 @@ onBeforeUnmount(() => {
         />
 
         <CloudUploadDialog v-model:open="showUploadDialog" />
-
-        <div class="px-6 pt-2.5 pb-1">
-          <div class="cloud-info-card">
-            <div class="flex items-center justify-between">
-              <div class="text-[13px] font-semibold text-text-main">云盘容量</div>
-              <div class="text-[11px] font-semibold text-primary-text">
-                {{ (usageRatio * 100).toFixed(1) }}%
-              </div>
-            </div>
-            <div class="cloud-progress-track">
-              <div class="cloud-progress-value" :style="{ width: `${usageRatio * 100}%` }"></div>
-            </div>
-            <div
-              class="flex items-center justify-between text-[11px] font-medium text-text-secondary"
-            >
-              <span>{{ formatBytes(usedCapacity) }} / {{ formatBytes(cloudCapacity) }}</span>
-              <span>可用 {{ formatBytes(cloudAvailable) }}</span>
-            </div>
-          </div>
-        </div>
 
         <Tabs model-value="songs" class="w-full" :style="{ minHeight: tabsMinHeight }">
           <PageStickyHeader
@@ -677,9 +663,9 @@ onBeforeUnmount(() => {
                     <SongSearchInput v-model="searchQuery" />
                     <Button
                       variant="unstyled"
-                      size="none"
+                      size="icon"
                       @click="handleLocate"
-                      class="action-icon song-locate-btn p-2"
+                      class="action-icon song-locate-btn"
                       tooltip="定位当前播放"
                     >
                       <Icon :icon="iconCurrentLocation" width="16" height="16" />
@@ -705,7 +691,7 @@ onBeforeUnmount(() => {
               class="flex items-center justify-center gap-3 py-4 text-sm text-text-secondary"
             >
               <span>{{ loadError }}</span>
-              <Button variant="outline" size="sm" @click="retryCloud">重试加载</Button>
+              <Button variant="outline" size="default" @click="retryCloud">重试加载</Button>
             </div>
             <div
               v-if="!loading && !loadError && songs.length === 0"
@@ -720,7 +706,7 @@ onBeforeUnmount(() => {
               <div class="mt-2 text-[13px] font-medium text-text-secondary">上传后会展示在这里</div>
               <Button
                 variant="soft-secondary"
-                size="md"
+                size="default"
                 class="mt-5 gap-2"
                 @click="cloudUploadStore.requestOpen('start')"
               >
@@ -773,7 +759,7 @@ onBeforeUnmount(() => {
           <template #footer>
             <Button
               variant="outline"
-              size="sm"
+              size="default"
               :disabled="deletingCloudSong"
               @click="closeDeleteCloudSongDialog"
             >
@@ -781,7 +767,7 @@ onBeforeUnmount(() => {
             </Button>
             <Button
               variant="danger"
-              size="sm"
+              size="default"
               :loading="deletingCloudSong"
               @click="confirmDeleteCloudSong"
             >
@@ -802,25 +788,22 @@ onBeforeUnmount(() => {
   min-height: 320px;
 }
 
-.cloud-info-card {
-  padding: 14px;
-  border-radius: var(--radius-card);
-  background: var(--control-muted-bg);
-  border: 1px solid var(--border-subtle);
+.cloud-capacity {
+  width: 232px;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 
-.cloud-progress-track {
-  width: 100%;
-  height: 8px;
-  border-radius: 999px;
+.cloud-capacity-track {
+  height: 4px;
   overflow: hidden;
+  border-radius: 999px;
   background: var(--control-track-bg);
 }
 
-.cloud-progress-value {
+.cloud-capacity-value {
   height: 100%;
   border-radius: inherit;
   background: var(--color-primary);

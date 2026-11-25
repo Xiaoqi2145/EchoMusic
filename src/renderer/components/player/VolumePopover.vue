@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { SliderRoot, SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
+import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
+import SliderRoot from '@/components/ui/SliderRoot.vue';
 import Popover from '@/components/ui/Popover.vue';
 import Button from '@/components/ui/Button.vue';
-import { iconVolume2, iconVolume1, iconVolume3 } from '@/icons';
+import VolumeIcon from './VolumeIcon.vue';
 import { usePlayerControls } from '@/composables/usePlayerControls';
 
 const { player, handleVolumeChange, toggleMute } = usePlayerControls();
@@ -12,14 +13,12 @@ interface Props {
   variant?: 'lyric' | 'bar';
   side?: 'top' | 'bottom';
   open?: boolean;
-  showArrow?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   variant: 'bar',
   side: 'top',
   open: undefined,
-  showArrow: true,
 });
 const emit = defineEmits<{ 'update:open': [open: boolean] }>();
 
@@ -33,9 +32,6 @@ const popoverOpen = computed({
   },
 });
 
-// 滚轮保持弹出层不消失的定时器
-let wheelKeepAliveTimer: ReturnType<typeof setTimeout> | null = null;
-
 const handleWheel = (e: WheelEvent) => {
   // 弹出层未打开时不拦截，让 Sidebar 正常滚动
   if (!popoverOpen.value) return;
@@ -46,25 +42,18 @@ const handleWheel = (e: WheelEvent) => {
   const step = (normalized / 120) * 5;
   const direction = isMac ? 1 : -1;
   player.adjustVolume(step * direction);
-
-  // 滚轮操作时保持弹出层打开
-  if (wheelKeepAliveTimer) clearTimeout(wheelKeepAliveTimer);
-  popoverOpen.value = true;
-  wheelKeepAliveTimer = setTimeout(() => {
-    wheelKeepAliveTimer = null;
-  }, 300);
 };
 </script>
 
 <template>
   <div class="flex items-center" @wheel="handleWheel">
     <Popover
+      :show-arrow="false"
       v-model:open="popoverOpen"
-      :trigger="props.open === undefined ? 'hover' : 'click'"
+      trigger="click"
       :side="side"
       align="center"
-      :side-offset="0"
-      :show-arrow="props.showArrow"
+      :side-offset="8"
       content-class="vol-popover"
       @open-auto-focus="$event.preventDefault()"
     >
@@ -79,12 +68,10 @@ const handleWheel = (e: WheelEvent) => {
               ? 'flex h-10 w-10 items-center justify-center rounded-full transition-all hover:scale-110 active:scale-90'
               : 'flex h-9 w-9 items-center justify-center hover:scale-110 active:scale-90',
           ]"
-          @click.stop="toggleMute"
-          :aria-label="player.volume === 0 ? '取消静音' : '静音'"
+          :tooltip="`音量 · ${Math.round(player.volume)}%`"
+          aria-label="音量"
         >
-          <Icon v-if="player.volume === 0" :icon="iconVolume3" width="22" height="22" />
-          <Icon v-else-if="player.volume <= 50" :icon="iconVolume1" width="22" height="22" />
-          <Icon v-else :icon="iconVolume2" width="22" height="22" />
+          <VolumeIcon />
         </Button>
       </template>
       <div class="vol-body">
@@ -106,6 +93,17 @@ const handleWheel = (e: WheelEvent) => {
         </SliderRoot>
         <span class="vol-value">{{ Math.round(player.volume) }}</span>
       </div>
+      <Button
+        variant="unstyled"
+        size="none"
+        type="button"
+        class="vol-mute-button flex h-6 w-full items-center justify-center"
+        :aria-label="player.volume === 0 ? '取消静音' : '静音'"
+        :aria-pressed="player.volume === 0"
+        @click="toggleMute"
+      >
+        <VolumeIcon :width="16" :height="16" />
+      </Button>
     </Popover>
   </div>
 </template>
@@ -135,6 +133,11 @@ const handleWheel = (e: WheelEvent) => {
   cursor: pointer;
   width: 24px;
   flex: 1;
+}
+
+.vol-mute-button {
+  margin-top: 6px;
+  color: var(--color-text-secondary);
 }
 
 .vol-value {

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { watchUserSession } from '@/utils/watchUserSession';
+
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { captureUserSession } from '@/utils/userSession';
 import { useVModel } from '@vueuse/core';
@@ -46,6 +48,24 @@ const PLATFORM_HINTS = ['网易云', 'QQ 音乐', '酷我', '酷狗', '汽水', 
 const props = withDefaults(defineProps<Props>(), { open: false });
 const emit = defineEmits<{ (e: 'update:open', value: boolean): void }>();
 const open = useVModel(props, 'open', emit, { defaultValue: false });
+// 在关闭前确认，保持主弹窗实例和嵌套确认弹窗的焦点、层级顺序稳定。
+const dialogOpen = computed({
+  get: () => open.value,
+  set: (value: boolean) => {
+    if (
+      !value &&
+      step.value === 'progress' &&
+      isImporting.value &&
+      currentDialogRun &&
+      canContinueTask(currentDialogRun)
+    ) {
+      if (settingStore.importBackgroundConfirmDismissed) runInBackground();
+      else showBackgroundConfirm.value = true;
+      return;
+    }
+    open.value = value;
+  },
+});
 
 const playlistStore = usePlaylistStore();
 const userStore = useUserStore();
@@ -270,12 +290,8 @@ watch(
         currentDialogRun &&
         canContinueTask(currentDialogRun)
       ) {
-        if (settingStore.importBackgroundConfirmDismissed) {
-          runInBackground();
-          return;
-        }
-        showBackgroundConfirm.value = true;
-        open.value = true;
+        // 父级实际关闭时保留后台任务，不能重新激活正在退出的弹窗。
+        runInBackground();
         return;
       }
       if (isStarting.value) currentDialogRun?.dismiss();
@@ -299,13 +315,8 @@ watch(
   { flush: 'sync' },
 );
 
-watch(
-  [
-    () => userStore.isLoggedIn,
-    () => userStore.accountRevision,
-    () => userStore.info?.userid ?? userStore.info?.userId,
-    () => userStore.info?.token,
-  ],
+watchUserSession(
+  userStore,
   () => {
     currentDialogRun?.dismiss();
     cancelReset();
@@ -718,7 +729,7 @@ const itemStatusLabel = (status: ImportItemResult['status']) => {
 
 <template>
   <Dialog
-    v-model:open="open"
+    v-model:open="dialogOpen"
     content-class="import-playlist-dialog"
     show-close
     no-scroll
@@ -815,12 +826,7 @@ const itemStatusLabel = (status: ImportItemResult['status']) => {
           class="w-full"
           @update:model-value="setExistingListId"
         />
-        <Input
-          v-else
-          v-model="newScreenshotPlaylistName"
-          placeholder="请输入新歌单名称"
-          input-class="h-10 rounded-xl px-3 text-[13px]"
-        />
+        <Input v-else v-model="newScreenshotPlaylistName" placeholder="请输入新歌单名称" />
         <p class="import-hint">识别结果会添加到所选歌单，或写入新建歌单。</p>
       </template>
 
@@ -901,12 +907,16 @@ const itemStatusLabel = (status: ImportItemResult['status']) => {
 
     <template #footer>
       <template v-if="step === 'input'">
-        <Button variant="secondary" size="sm" :disabled="isStarting" @click="open = false"
+        <Button
+          variant="secondary"
+          size="default"
+          :disabled="isStarting"
+          @click="dialogOpen = false"
           >取消</Button
         >
         <Button
           variant="primary"
-          size="sm"
+          size="default"
           :loading="isStarting"
           :disabled="!canStart"
           @click="startImport"
@@ -930,13 +940,13 @@ const itemStatusLabel = (status: ImportItemResult['status']) => {
             {{ summary.failed }}</span
           >
         </div>
-        <Button v-if="isImporting" variant="secondary" size="sm" @click="stopMonitoring">{{
+        <Button v-if="isImporting" variant="secondary" size="default" @click="stopMonitoring">{{
           importTaskStore.phase === 'cloud' ? '停止查看' : '停止导入'
         }}</Button>
-        <Button v-if="isImporting" variant="primary" size="sm" @click="runInBackground"
+        <Button v-if="isImporting" variant="primary" size="default" @click="runInBackground"
           >后台运行</Button
         >
-        <Button v-else variant="primary" size="sm" @click="closeResult">完成</Button>
+        <Button v-else variant="primary" size="default" @click="closeResult">完成</Button>
       </template>
     </template>
   </Dialog>
@@ -955,7 +965,6 @@ const itemStatusLabel = (status: ImportItemResult['status']) => {
         v-model="duplicatePlaylistName"
         aria-label="新歌单名称"
         placeholder="请输入新歌单名称"
-        input-class="h-10 rounded-xl px-3 text-[13px]"
         @keydown.enter.prevent="finishDuplicateNameConfirm(true)"
       />
       <p class="text-[12px] text-text-secondary leading-relaxed">
@@ -967,10 +976,12 @@ const itemStatusLabel = (status: ImportItemResult['status']) => {
       </p>
     </div>
     <template #footer>
-      <Button variant="secondary" size="sm" @click="finishDuplicateNameConfirm(false)">取消</Button>
+      <Button variant="secondary" size="default" @click="finishDuplicateNameConfirm(false)"
+        >取消</Button
+      >
       <Button
         variant="primary"
-        size="sm"
+        size="default"
         :disabled="!duplicatePlaylistName.trim()"
         @click="finishDuplicateNameConfirm(true)"
       >
@@ -1000,8 +1011,10 @@ const itemStatusLabel = (status: ImportItemResult['status']) => {
       </label>
     </div>
     <template #footer>
-      <Button variant="secondary" size="sm" @click="showBackgroundConfirm = false">留在本页</Button>
-      <Button variant="primary" size="sm" @click="confirmBackgroundImport">我知道了</Button>
+      <Button variant="secondary" size="default" @click="showBackgroundConfirm = false"
+        >留在本页</Button
+      >
+      <Button variant="primary" size="default" @click="confirmBackgroundImport">我知道了</Button>
     </template>
   </Dialog>
 </template>

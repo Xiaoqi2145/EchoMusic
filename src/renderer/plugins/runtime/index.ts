@@ -125,6 +125,11 @@ export const pluginRuntimeState = reactive({
 });
 
 const activePlugins = new Map<string, ActivePlugin>();
+let completeFirstPluginRefresh: () => void;
+const firstPluginRefresh = new Promise<void>((resolve) => {
+  completeFirstPluginRefresh = resolve;
+});
+export const waitForPluginRuntimeReady = () => firstPluginRefresh;
 let hostRef: PluginRuntimeHost | null = null;
 let runtimeErrorHandlersInstalled = false;
 
@@ -554,6 +559,7 @@ export const refreshPlugins = async (
     }
   } finally {
     pluginRuntimeState.loading = false;
+    completeFirstPluginRefresh();
 
     // 插件刷新完成后，重新同步当前播放状态，避免歌曲、歌词、封面不同步
     if (!options.miniPlayer && !options.desktopLyric) {
@@ -597,9 +603,12 @@ export const clearRuntimePluginFailure = async (pluginId?: string) => {
   clearRecordFailure(pluginId);
 };
 
-export const uninstallRuntimePlugin = async (pluginId: string) => {
+export const uninstallRuntimePlugin = async (
+  pluginId: string,
+  options?: { removeData?: boolean },
+) => {
   await deactivatePlugin(pluginId);
-  const result = await window.electron.plugins?.uninstall(pluginId);
+  const result = await window.electron.plugins?.uninstall(pluginId, options);
   if (!result?.ok) {
     throw new Error(result?.error || '插件卸载失败');
   }

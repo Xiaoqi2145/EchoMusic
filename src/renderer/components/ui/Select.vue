@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { vTooltip } from '@/components/ui/tooltip';
 import { computed, ref, watch, nextTick } from 'vue';
 import Popover from './Popover.vue';
-import Tooltip from './Tooltip.vue';
 import Tag from './Tag.vue';
 import { iconChevronDown, iconCheckMark, iconX } from '@/icons';
+import type { ControlSize } from './controlSizes';
 
 type SelectValueType = string | number;
 
@@ -18,10 +19,13 @@ interface Props {
   options: SelectOption[];
   placeholder?: string;
   class?: string;
+  size?: ControlSize;
   disabled?: boolean;
   ariaLabel?: string;
   /** 弹层默认与选择框右侧对齐，空间不足时自动避让 */
   contentAlign?: 'start' | 'center' | 'end';
+  /** 长选项自动换行，完整显示名称 */
+  wrapOptions?: boolean;
   /** 是否可搜索 */
   filterable?: boolean;
   /** 是否可清空 */
@@ -38,7 +42,9 @@ const props = withDefaults(defineProps<Props>(), {
   options: () => [],
   placeholder: '请选择',
   disabled: false,
+  size: 'default',
   contentAlign: 'end',
+  wrapOptions: false,
   filterable: false,
   clearable: false,
   multiple: false,
@@ -101,7 +107,10 @@ const filteredOptions = computed(() => {
 });
 
 // 虚拟滚动
-const useVirtual = computed(() => filteredOptions.value.length > props.virtualThreshold);
+// Wrapped labels have variable heights, so they cannot use fixed-height virtualization.
+const useVirtual = computed(
+  () => !props.wrapOptions && filteredOptions.value.length > props.virtualThreshold,
+);
 const triggerRef = ref<HTMLElement | null>(null);
 const menuWidth = ref<number | null>(null);
 const measureMenuWidth = () => {
@@ -238,104 +247,106 @@ watch(open, (val) => {
     :side-offset="6"
     :show-arrow="false"
     :disabled="props.disabled"
-    content-class="echo-select-content"
+    :content-class="
+      props.wrapOptions ? 'echo-select-content echo-select-content-wrap' : 'echo-select-content'
+    "
     :content-style="{
       width: menuWidth === null ? 'var(--reka-popover-trigger-width)' : `${menuWidth}px`,
     }"
   >
     <template #trigger>
-      <Tooltip
-        :content="props.multiple ? selectedTags.map((tag) => tag.label).join('、') : selectedLabel"
-        :overflow-only="!props.multiple && !props.filterable"
+      <div
+        v-tooltip="{
+          content: props.multiple ? selectedTags.map((tag) => tag.label).join('、') : selectedLabel,
+          mode: props.multiple && overflowCount > 0 ? 'always' : 'overflow',
+          disabled: props.filterable && !!searchTerm,
+        }"
+        ref="triggerRef"
+        :class="[
+          'echo-select-trigger echo-field-sized motion-control-feedback',
+          `echo-field-${size}`,
+          props.class,
+          { 'is-disabled': props.disabled },
+        ]"
+        :data-state="open ? 'open' : 'closed'"
+        role="combobox"
+        :tabindex="props.disabled ? -1 : 0"
+        :aria-label="props.ariaLabel"
+        :aria-expanded="open"
+        :aria-disabled="props.disabled"
+        @keydown.enter.self.prevent="!props.disabled && (open = !open)"
+        @keydown.space.self.prevent="!props.disabled && (open = !open)"
+        @keydown.esc.stop.prevent="open = false"
+        @mouseenter="isHovered = true"
+        @mouseleave="isHovered = false"
       >
-        <template #trigger>
-          <div
-            ref="triggerRef"
-            :class="[
-              'echo-select-trigger motion-control-feedback',
-              props.class,
-              { 'is-disabled': props.disabled },
-            ]"
-            :data-state="open ? 'open' : 'closed'"
-            role="combobox"
-            :tabindex="props.disabled ? -1 : 0"
-            :aria-label="props.ariaLabel"
-            :aria-expanded="open"
-            :aria-disabled="props.disabled"
-            @keydown.enter.self.prevent="!props.disabled && (open = !open)"
-            @keydown.space.self.prevent="!props.disabled && (open = !open)"
-            @keydown.esc.stop.prevent="open = false"
-            @mouseenter="isHovered = true"
-            @mouseleave="isHovered = false"
+        <!-- 多选标签 -->
+        <div v-if="props.multiple" class="echo-select-tags">
+          <Tag
+            v-for="tag in visibleTags"
+            :key="String(tag.value)"
+            class="echo-select-tag"
+            tone="accent"
+            size="sm"
           >
-            <!-- 多选标签 -->
-            <div v-if="props.multiple" class="echo-select-tags">
-              <Tag
-                v-for="tag in visibleTags"
-                :key="String(tag.value)"
-                class="echo-select-tag"
-                tone="accent"
-                size="sm"
-              >
-                <span class="echo-select-tag-text">{{ tag.label }}</span>
-                <span
-                  class="echo-select-tag-close motion-control-feedback"
-                  @click="removeTag(tag.value, $event)"
-                >
-                  <Icon :icon="iconX" width="10" height="10" />
-                </span>
-              </Tag>
-              <Tag v-if="overflowCount > 0" class="echo-select-tag" tone="muted" size="sm">
-                +{{ overflowCount }}
-              </Tag>
-              <input
-                v-if="props.filterable"
-                ref="inputRef"
-                v-model="searchTerm"
-                class="echo-select-input"
-                :disabled="props.disabled"
-                :placeholder="selectedTags.length === 0 ? props.placeholder : ''"
-                @keydown.stop="handleSearchKeydown"
-              />
-              <span v-else-if="selectedTags.length === 0" class="echo-select-placeholder">
-                {{ props.placeholder }}
-              </span>
-            </div>
-            <!-- 单选 -->
-            <template v-else>
-              <input
-                v-if="props.filterable"
-                ref="inputRef"
-                v-model="searchTerm"
-                class="echo-select-input"
-                :disabled="props.disabled"
-                :placeholder="selectedLabel || props.placeholder"
-                @keydown.stop="handleSearchKeydown"
-              />
-              <span
-                v-else
-                class="echo-select-value"
-                data-tooltip-label
-                :class="{ 'is-placeholder': !selectedLabel }"
-              >
-                {{ selectedLabel || props.placeholder }}
-              </span>
-            </template>
-
-            <!-- 清除 / 箭头 -->
+            <span class="echo-select-tag-text" data-tooltip-label>{{ tag.label }}</span>
             <span
-              v-if="showClear"
-              class="echo-select-clear motion-control-feedback"
-              @click="handleClear"
+              class="echo-select-tag-close motion-control-feedback"
+              @click="removeTag(tag.value, $event)"
             >
-              <Icon :icon="iconX" width="12" height="12" />
+              <Icon :icon="iconX" width="10" height="10" />
             </span>
-            <span v-else class="echo-select-arrow" :class="{ 'is-open': open }">
-              <Icon :icon="iconChevronDown" width="14" height="14" />
-            </span>
-          </div>
+          </Tag>
+          <Tag v-if="overflowCount > 0" class="echo-select-tag" tone="muted" size="sm">
+            +{{ overflowCount }}
+          </Tag>
+          <input
+            v-if="props.filterable"
+            ref="inputRef"
+            v-model="searchTerm"
+            class="echo-select-input"
+            :disabled="props.disabled"
+            :placeholder="selectedTags.length === 0 ? props.placeholder : ''"
+            @keydown.stop="handleSearchKeydown"
+          />
+          <span v-else-if="selectedTags.length === 0" class="echo-select-placeholder">
+            {{ props.placeholder }}
+          </span>
+        </div>
+        <!-- 单选 -->
+        <template v-else>
+          <input
+            v-if="props.filterable"
+            ref="inputRef"
+            v-model="searchTerm"
+            class="echo-select-input"
+            data-tooltip-label
+            :disabled="props.disabled"
+            :placeholder="selectedLabel || props.placeholder"
+            @keydown.stop="handleSearchKeydown"
+          />
+          <span
+            v-else
+            class="echo-select-value"
+            data-tooltip-label
+            :class="{ 'is-placeholder': !selectedLabel }"
+          >
+            {{ selectedLabel || props.placeholder }}
+          </span>
         </template>
-      </Tooltip>
+
+        <!-- 清除 / 箭头 -->
+        <span
+          v-if="showClear"
+          class="echo-select-clear motion-control-feedback"
+          @click="handleClear"
+        >
+          <Icon :icon="iconX" width="12" height="12" />
+        </span>
+        <span v-else class="echo-select-arrow" :class="{ 'is-open': open }">
+          <Icon :icon="iconChevronDown" width="14" height="14" />
+        </span>
+      </div>
     </template>
 
     <div v-if="filteredOptions.length === 0" class="echo-select-empty">无匹配项</div>
@@ -354,38 +365,30 @@ watch(open, (val) => {
             ...(useVirtual ? { transform: `translateY(${offsetY}px)` } : {}),
           }"
         >
-          <Tooltip
+          <button
+            v-tooltip="{
+              content: option.label,
+              side: 'left',
+              mode: 'overflow',
+              ignoreNonKeyboardFocus: true,
+            }"
             v-for="option in visibleItems"
             :key="String(option.value)"
-            :content="option.label"
-            side="left"
-            overflow-only
-            ignore-non-keyboard-focus
+            type="button"
+            class="echo-select-item"
+            :class="{
+              'is-selected': isSelected(option.value),
+              'is-disabled': option.disabled,
+            }"
+            :style="useVirtual ? { height: ITEM_HEIGHT + 'px' } : {}"
+            :disabled="props.disabled || option.disabled"
+            @click="handleSelect(option)"
           >
-            <template #trigger>
-              <button
-                type="button"
-                class="echo-select-item"
-                :class="{
-                  'is-selected': isSelected(option.value),
-                  'is-disabled': option.disabled,
-                }"
-                :style="useVirtual ? { height: ITEM_HEIGHT + 'px' } : {}"
-                :disabled="props.disabled || option.disabled"
-                @click="handleSelect(option)"
-              >
-                <span class="echo-select-item-text" data-tooltip-label>{{ option.label }}</span>
-                <span class="echo-select-item-check" aria-hidden="true">
-                  <Icon
-                    v-if="isSelected(option.value)"
-                    :icon="iconCheckMark"
-                    width="14"
-                    height="14"
-                  />
-                </span>
-              </button>
-            </template>
-          </Tooltip>
+            <span class="echo-select-item-text" data-tooltip-label>{{ option.label }}</span>
+            <span class="echo-select-item-check" aria-hidden="true">
+              <Icon v-if="isSelected(option.value)" :icon="iconCheckMark" width="14" height="14" />
+            </span>
+          </button>
         </div>
       </div>
     </div>
@@ -396,8 +399,9 @@ watch(open, (val) => {
 @reference "@/style.css";
 
 .echo-select-trigger {
-  @apply inline-flex h-9 px-3 rounded-control text-text-main text-[13px] font-semibold items-center gap-2 cursor-pointer overflow-hidden;
-  background: var(--control-muted-bg);
+  @apply inline-flex rounded-control text-text-main items-center gap-2 cursor-pointer overflow-hidden;
+  padding: 0 var(--field-padding-x);
+  background: var(--field-bg);
   border: 0;
   box-shadow: var(--control-neutral-action-shadow);
 }
@@ -438,11 +442,13 @@ watch(open, (val) => {
 }
 
 .echo-select-input {
-  @apply flex-1 min-w-[40px] h-full bg-transparent text-text-main text-[13px] font-semibold outline-none;
+  @apply flex-1 min-w-[40px] h-full bg-transparent text-text-main outline-none;
+  font-size: inherit;
+  font-weight: inherit;
 }
 
 .echo-select-input::placeholder {
-  @apply text-text-secondary font-semibold;
+  @apply text-text-secondary;
   opacity: 1;
 }
 
@@ -567,6 +573,20 @@ watch(open, (val) => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.echo-select-content-wrap .echo-select-item {
+  height: auto;
+  min-height: 36px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.echo-select-content-wrap .echo-select-item-text {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .echo-select-item-check {

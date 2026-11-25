@@ -37,12 +37,11 @@ import type { Song } from '@/models/song';
 import { formatDate } from '@/utils/format';
 import { useUserStore } from '@/stores/user';
 import Button from '@/components/ui/Button.vue';
-import Tooltip from '@/components/ui/Tooltip.vue';
 import { mapPlaylistMeta, resolvePlaylistTrackQueryId } from '@/utils/mappers';
 import { parsePlaylistTracks } from '@/utils/mappers';
 import type { PlaylistMeta } from '@/models/playlist';
 import type { SortField, SortOrder } from '@/components/music/SongListHeader.vue';
-import { usePlaylistStore } from '@/stores/playlist';
+import { usePlaylistStore, matchesFavoriteEntry } from '@/stores/playlist';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingStore } from '@/stores/setting';
 import {
@@ -61,7 +60,7 @@ import { replaceQueueAndPlay } from '@/utils/playback';
 import { copyShareTarget, createPlaylistShareTarget } from '@/utils/share';
 import { useToastStore } from '@/stores/toast';
 import { PagedSongLoader } from '@/utils/PagedSongLoader';
-import { captureUserSession } from '@/utils/userSession';
+import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import { useScrollContainer } from '@/composables/usePageScroll';
 import { useStickyTabsLayout } from '@/composables/useStickyTabsLayout';
@@ -208,25 +207,33 @@ const currentPlaylistContentIds = computed(() =>
 );
 
 const isFavoritePlaylist = computed(() => {
-  if (!playlist.value) return false;
-  const currentIds = currentPlaylistIds.value;
-  if (currentIds.length === 0) return false;
+  const meta = playlist.value;
+  if (!meta) return false;
   const currentUserId = userStore.info?.userid;
   return playlistStore.userPlaylists.some((entry) => {
     if (entry.source === 2) return false;
     if (currentUserId && entry.listCreateUserid === currentUserId) return false;
-    const entryIds = [
-      entry.id,
-      entry.listid,
-      entry.listCreateListid,
-      entry.globalCollectionId,
-      entry.listCreateGid,
-    ]
-      .filter((item): item is string | number => item !== undefined && item !== null && item !== '')
-      .map((item) => String(item));
-    return entryIds.some((id) => currentIds.includes(id));
+    // 仅比较全局唯一身份（gid，缺失时回退原创建者组合键，见 matchesFavoriteEntry），
+    // 不再用 listid/listCreateListid 这类按账号分配的小整数匹配——
+    // 跨歌单撞号会造成「任意歌单都显示已收藏」并误删其他收藏。
+    return matchesFavoriteEntry(entry, meta);
   });
 });
+
+// 收藏/取消收藏共用入口：失败时明确提示，避免「点了没反应」被误读为已生效。
+// 账号切换会让进行中的操作返回失败，这不是操作本身失败，不弹提示。
+const togglePlaylistFavorite = async () => {
+  const meta = playlist.value;
+  if (!meta || !userStore.isLoggedIn) return;
+  const isFavorite = isFavoritePlaylist.value;
+  const sessionUserId = userStore.info?.userid;
+  const succeeded = isFavorite
+    ? await playlistStore.unfavoritePlaylist(meta, sessionUserId)
+    : await playlistStore.favoritePlaylist(meta, sessionUserId);
+  const sessionStillCurrent = userStore.isLoggedIn && userStore.info?.userid === sessionUserId;
+  if (!succeeded && sessionStillCurrent)
+    toastStore.actionFailed(isFavorite ? '取消收藏' : '收藏歌单');
+};
 
 const songTotalCount = computed(() => {
   const metaCount = playlist.value?.count ?? 0;
@@ -571,10 +578,7 @@ onBeforeUnmount(() => {
 
 const playlistSessionSources = [
   () => playlistStore.userCollectionsGeneration,
-  () => userStore.isLoggedIn,
-  () => userStore.accountRevision,
-  () => userStore.info?.userid ?? userStore.info?.userId,
-  () => userStore.info?.token,
+  ...userSessionSources(userStore),
 ];
 watch(
   playlistSessionSources,
@@ -633,15 +637,7 @@ const secondaryActions = computed(() => {
       label: isFavoritePlaylist.value ? '已收藏' : '收藏',
       emphasized: isFavoritePlaylist.value,
       tone: 'favorite',
-      onTap: async () => {
-        if (!playlist.value) return;
-        if (!userStore.isLoggedIn) return;
-        if (isFavoritePlaylist.value) {
-          await playlistStore.unfavoritePlaylist(playlist.value, userStore.info?.userid);
-        } else {
-          await playlistStore.favoritePlaylist(playlist.value, userStore.info?.userid);
-        }
-      },
+      onTap: togglePlaylistFavorite,
     });
   }
 
@@ -875,13 +871,16 @@ watch(
           ref="sliverHeaderRef"
           typeLabel="PLAYLIST"
           :title="playlist.name"
+          :description="playlist.intro"
+          @description-click="showIntroDialog = true"
           :coverUrl="playlistCoverUrl"
           :hasDetails="true"
+          distribute-details
           :expandedHeight="176"
           :collapsedHeight="56"
         >
           <template #details>
-            <div class="flex flex-col gap-2">
+            <div class="contents">
               <div class="flex items-center gap-3">
                 <div class="flex items-center gap-2">
                   <Avatar :src="playlist.userPic" :size="20" class="rounded-full overflow-hidden" />
@@ -900,24 +899,17 @@ watch(
                 >
                   <Icon :icon="iconMusic" width="12" height="12" />
                   <span>{{ songTotalCount }}</span>
-                  <Tooltip v-if="playlistFilteredInvalidCount > 0" side="bottom" align="center">
-                    <template #trigger>
-                      <Button
-                        variant="unstyled"
-                        size="none"
-                        class="action-icon song-filter-info-btn"
-                      >
-                        <Icon :icon="iconInfo" width="14" height="14" />
-                      </Button>
-                    </template>
-
-                    <span class="block whitespace-pre-line"
-                      >当前列表已过滤 {{ playlistFilteredInvalidCount }} 首无效歌曲</span
-                    >
-                    <span class="block whitespace-pre-line"
-                      >通常是因为歌曲信息缺失无法参与播放</span
-                    >
-                  </Tooltip>
+                  <Button
+                    v-if="playlistFilteredInvalidCount > 0"
+                    variant="unstyled"
+                    size="icon"
+                    class="action-icon song-filter-info-btn"
+                    aria-label="查看无效歌曲过滤说明"
+                    :tooltip="`当前列表已过滤 ${playlistFilteredInvalidCount} 首无效歌曲\n通常是因为歌曲信息缺失无法参与播放`"
+                    tooltip-side="bottom"
+                  >
+                    <Icon :icon="iconInfo" width="14" height="14" />
+                  </Button>
                 </span>
                 <Tag v-for="tag in playlistTags" :key="tag" tone="accent">
                   {{ tag }}
@@ -939,17 +931,17 @@ watch(
             <template v-if="activeTab === 'songs'">
               <Button
                 variant="unstyled"
-                size="none"
+                size="icon"
                 @click="handlePlayAll"
-                class="action-icon p-2 hover:bg-[var(--control-hover-bg)] text-primary-text"
+                class="action-icon hover:bg-[var(--control-hover-bg)] text-primary-text"
               >
                 <Icon :icon="iconPlay" width="20" height="20" />
               </Button>
               <Button
                 variant="unstyled"
-                size="none"
+                size="icon"
                 @click="openBatchDrawer"
-                class="action-icon p-2 hover:bg-[var(--control-hover-bg)] icon-action"
+                class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
               >
                 <Icon :icon="iconList" width="18" height="18" />
               </Button>
@@ -958,18 +950,9 @@ watch(
             <Button
               v-if="!isOwnerPlaylist && userStore.isLoggedIn"
               variant="unstyled"
-              size="none"
-              @click="
-                () => {
-                  if (!playlist) return;
-                  if (isFavoritePlaylist) {
-                    playlistStore.unfavoritePlaylist(playlist, userStore.info?.userid);
-                  } else {
-                    playlistStore.favoritePlaylist(playlist, userStore.info?.userid);
-                  }
-                }
-              "
-              class="action-icon p-2 rounded-lg hover:bg-[var(--control-hover-bg)] text-red-500"
+              size="icon"
+              @click="togglePlaylistFavorite"
+              class="action-icon rounded-lg hover:bg-[var(--control-hover-bg)] text-red-500"
             >
               <Icon
                 :icon="isFavoritePlaylist ? iconHeartFilled : iconHeart"
@@ -980,19 +963,19 @@ watch(
             <Button
               v-if="editablePlaylist"
               variant="unstyled"
-              size="none"
+              size="icon"
               tooltip="编辑歌单"
               aria-label="编辑歌单"
               @click="showPlaylistEdit = true"
-              class="action-icon p-2 hover:bg-[var(--control-hover-bg)] icon-action"
+              class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
             >
               <Icon :icon="iconPencil" width="18" height="18" />
             </Button>
             <Button
               variant="unstyled"
-              size="none"
+              size="icon"
               @click="handleSharePlaylist"
-              class="action-icon p-2 hover:bg-[var(--control-hover-bg)] icon-action"
+              class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
             >
               <Icon :icon="iconShare" width="18" height="18" />
             </Button>
@@ -1004,22 +987,6 @@ watch(
           :songs="songs"
           :source-id="playlist?.listid || playlist?.id"
         />
-
-        <div v-if="playlist.intro" class="px-6 pt-1.5 pb-1.5">
-          <div class="text-[15px] font-semibold text-text-main">歌单介绍</div>
-          <div class="mt-1.5 text-[12px] leading-relaxed text-text-secondary line-clamp-1">
-            {{ playlist.intro }}
-          </div>
-          <Button
-            variant="unstyled"
-            size="none"
-            type="button"
-            class="mt-0.5 text-[11px] font-semibold text-primary-text"
-            @click="showIntroDialog = true"
-          >
-            查看详情
-          </Button>
-        </div>
 
         <!-- 2. Sticky Tabs + 表头 -->
         <Tabs
@@ -1052,7 +1019,7 @@ watch(
                       class="action-icon song-sort-btn"
                       v-if="playlistOrderTarget"
                       variant="soft-secondary"
-                      size="none"
+                      size="icon"
                       tooltip="调整歌曲顺序"
                       @click="showPlaylistOrder = true"
                     >
@@ -1061,9 +1028,9 @@ watch(
                     <SongSearchInput v-model="searchQuery" />
                     <Button
                       variant="unstyled"
-                      size="none"
+                      size="icon"
                       @click="handleLocate"
-                      class="action-icon song-locate-btn p-2"
+                      class="action-icon song-locate-btn"
                       tooltip="定位当前播放"
                     >
                       <Icon :icon="iconCurrentLocation" width="18" height="18" />
@@ -1208,11 +1175,10 @@ watch(
 }
 
 .song-filter-info-btn {
+  --button-height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
   color: #f59e0b;
   transition: all 0.2s ease;
 }

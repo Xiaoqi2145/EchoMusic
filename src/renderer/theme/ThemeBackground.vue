@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useThemeStore } from '@/stores/theme';
 import { useToastStore } from '@/stores/toast';
 import ThemeContent from './ThemeContent.vue';
+import ThemeImage from './ThemeImage.vue';
 import { CUSTOM_THEME_KEY } from './model';
 import { extractAverageColor } from '@/utils/color';
 const theme = useThemeStore(),
@@ -10,26 +11,33 @@ const theme = useThemeStore(),
 const imageUrl = ref('');
 const isCustom = computed(() => theme.effectiveThemeKey === CUSTOM_THEME_KEY);
 let revision = 0;
+let loadedSource = '';
 let sampling: AbortController | undefined;
 const source = computed(() => theme.backgroundImage);
 watch(
-  [source, isCustom],
-  async ([value, custom]) => {
+  [source, isCustom, () => theme.backgroundSampleKey],
+  async ([value, custom, key]) => {
     const current = ++revision;
     sampling?.abort();
     const controller = new AbortController();
     sampling = controller;
-    imageUrl.value = '';
+    if (loadedSource !== value) imageUrl.value = '';
     if (!value) return;
     try {
-      const result = /^[a-f0-9]{64}\.png$/.test(value)
-        ? await window.electron.ipcRenderer.invoke('appearance:read-image', value)
-        : { url: value };
+      const result = imageUrl.value
+        ? { url: imageUrl.value }
+        : /^[a-f0-9]{64}\.png$/.test(value)
+          ? await window.electron.ipcRenderer.invoke('appearance:read-image', value)
+          : { url: value };
       if (current !== revision) return;
+      loadedSource = value;
       imageUrl.value = result.url;
       if (custom) {
-        const color = await extractAverageColor(result.url, { signal: controller.signal });
-        if (current === revision) theme.setCustomBackgroundSample(value, color);
+        const color = await extractAverageColor(result.url, {
+          signal: controller.signal,
+          crop: theme.override.background.crop,
+        });
+        if (current === revision) theme.setCustomBackgroundSample(value, color, key);
       }
     } catch {
       if (current === revision) toast.warning('背景图片不可用，已显示主题默认底色');
@@ -63,7 +71,13 @@ const style = computed(() => {
         backgroundColor: theme.appearance.background?.color ?? theme.appearance.tokens.shell,
       }"
     />
-    <div class="theme-background-image" :style="style" />
+    <ThemeImage
+      v-if="imageUrl && isCustom"
+      class="theme-background-image"
+      :image="imageUrl"
+      :background="theme.override.background"
+    />
+    <div v-else class="theme-background-image" :style="style" />
     <div
       v-if="imageUrl && isCustom && theme.override.background.shade"
       class="theme-background-shade"

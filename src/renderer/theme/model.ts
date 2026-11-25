@@ -1,4 +1,4 @@
-import { neutralThemePalette } from '../../shared/themePalette';
+import { DEFAULT_THEME_ACCENT, neutralThemePalette } from '../../shared/themePalette';
 
 export type AppearanceMode = 'theme' | 'system' | 'light' | 'dark';
 export type AccentSource = 'theme' | 'cover' | 'custom';
@@ -8,6 +8,14 @@ export interface AccentPreference {
   source: AccentSource;
   color: string;
 }
+export interface ThemeImageCrop {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+}
 export interface ThemeOverride {
   palette: { source: 'theme' | 'custom'; color: string };
   background: {
@@ -16,7 +24,10 @@ export interface ThemeOverride {
     positionX: number;
     positionY: number;
     fit: 'cover' | 'contain';
+    zoom: number;
+    crop: ThemeImageCrop | null;
     textColor: string;
+    accentColor: string;
     shade: number;
   };
   settings: Record<string, unknown>;
@@ -27,6 +38,7 @@ export interface AppearancePreference {
   overrides: Record<string, ThemeOverride>;
   accent: AccentPreference;
   transparency: number;
+  panelOpacity: number;
   windowFrosted: boolean;
   /** 失焦时强制保持毛玻璃渲染（仅 Windows 毛玻璃后端生效）。 */
   windowFrostedKeepOnBlur: boolean;
@@ -39,6 +51,7 @@ export type GeneralAppearancePreference = Pick<
   | 'accent'
   | 'atmosphere'
   | 'transparency'
+  | 'panelOpacity'
   | 'windowFrosted'
   | 'windowFrostedKeepOnBlur'
   | 'floatingSurfaceFrosted'
@@ -84,6 +97,7 @@ export const defaultAppearance = (): AppearancePreference => ({
   accent: { source: 'theme', color: '#0071e3' },
   atmosphere: { source: 'off', height: 70, strength: 100 },
   transparency: 0,
+  panelOpacity: PANEL_MATERIAL.opacity,
   windowFrosted: false,
   windowFrostedKeepOnBlur: false,
   floatingSurfaceFrosted: false,
@@ -96,7 +110,10 @@ export const defaultOverride = (): ThemeOverride => ({
     positionX: 50,
     positionY: 50,
     fit: 'cover',
+    zoom: 110,
+    crop: null,
     textColor: '#ffffff',
+    accentColor: DEFAULT_THEME_ACCENT,
     shade: 0,
   },
   settings: {},
@@ -167,6 +184,31 @@ export function paletteFromSeed(seed: string, dark: boolean): ThemeTokens {
   };
 }
 export const neutralTokens = (dark: boolean): ThemeTokens => neutralThemePalette(dark);
+export function normalizeImageCrop(
+  value: ThemeImageCrop | null | undefined,
+): ThemeImageCrop | null {
+  if (
+    !value ||
+    ![value.x, value.y, value.width, value.height, value.sourceWidth, value.sourceHeight].every(
+      Number.isFinite,
+    ) ||
+    value.sourceWidth < 1 ||
+    value.sourceHeight < 1 ||
+    value.width <= 0 ||
+    value.height <= 0
+  )
+    return null;
+  const x = clamp(value.x, 0, value.sourceWidth - 1);
+  const y = clamp(value.y, 0, value.sourceHeight - 1);
+  return {
+    x,
+    y,
+    width: clamp(value.width, 1, value.sourceWidth - x),
+    height: clamp(value.height, 1, value.sourceHeight - y),
+    sourceWidth: value.sourceWidth,
+    sourceHeight: value.sourceHeight,
+  };
+}
 export function normalizeOverride(value: ThemeOverride): ThemeOverride {
   const base = defaultOverride();
   if (!value || typeof value !== 'object') return base;
@@ -182,7 +224,12 @@ export function normalizeOverride(value: ThemeOverride): ThemeOverride {
       positionX: clamp(b.positionX, 0, 100),
       positionY: clamp(b.positionY, 0, 100),
       fit: b.fit === 'contain' ? 'contain' : 'cover',
+      zoom: b.zoom === undefined ? base.background.zoom : clamp(b.zoom, 100, 200),
+      crop: normalizeImageCrop(b.crop),
       textColor: validColor(b.textColor) ? b.textColor.toLowerCase() : '#ffffff',
+      accentColor: validColor(b.accentColor)
+        ? b.accentColor.toLowerCase()
+        : base.background.accentColor,
       shade: clamp(b.shade, 0, 85),
     };
   }

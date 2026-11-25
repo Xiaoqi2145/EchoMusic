@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { watchUserSession } from '@/utils/watchUserSession';
+
 import { useRouteTabs } from '@/composables/useRouteTabs';
 import PageStickyHeader from '@/components/ui/PageStickyHeader.vue';
 defineOptions({ name: 'favorites' });
@@ -505,22 +507,19 @@ onUnmounted(() => {
   loadMoreObserver = null;
 });
 
-watch(
-  () => [isLoggedIn.value, currentUserKey.value, userStore.accountRevision] as const,
-  ([loggedIn]) => {
-    accountGeneration += 1;
-    if (!loggedIn) {
-      resetFollowed();
-      resetVideos();
-      return;
-    }
-
+watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
+  accountGeneration += 1;
+  if (!loggedIn) {
     resetFollowed();
     resetVideos();
-    void refreshFavorites();
-    loadActiveTabData();
-  },
-);
+    return;
+  }
+
+  resetFollowed();
+  resetVideos();
+  void refreshFavorites();
+  loadActiveTabData();
+});
 </script>
 
 <template>
@@ -547,11 +546,12 @@ watch(
           title="我最喜爱"
           :coverUrl="favoriteCoverUrl"
           :hasDetails="true"
+          distribute-details
           :expandedHeight="176"
           :collapsedHeight="56"
         >
           <template #details>
-            <div class="flex flex-col gap-2">
+            <div class="contents">
               <div class="text-[13px] font-semibold text-text-secondary">
                 集中管理收藏的歌曲、歌手、用户、专辑与视频。
               </div>
@@ -581,17 +581,17 @@ watch(
             <template v-if="activeTab === 'songs'">
               <Button
                 variant="unstyled"
-                size="none"
+                size="icon"
                 @click="handlePlayAll"
-                class="action-icon p-2 hover:bg-[var(--control-hover-bg)] text-primary-text"
+                class="action-icon hover:bg-[var(--control-hover-bg)] text-primary-text"
               >
                 <Icon :icon="iconPlay" width="20" height="20" />
               </Button>
               <Button
                 variant="unstyled"
-                size="none"
+                size="icon"
                 @click="openBatchDrawer"
-                class="action-icon p-2 hover:bg-[var(--control-hover-bg)] icon-action"
+                class="action-icon hover:bg-[var(--control-hover-bg)] icon-action"
               >
                 <Icon :icon="iconList" width="18" height="18" />
               </Button>
@@ -647,7 +647,7 @@ watch(
                       class="action-icon song-sort-btn"
                       v-if="playlistOrderTarget"
                       variant="soft-secondary"
-                      size="none"
+                      size="icon"
                       tooltip="调整歌曲顺序"
                       @click="showPlaylistOrder = true"
                     >
@@ -656,9 +656,9 @@ watch(
                     <SongSearchInput v-model="searchQuery" />
                     <Button
                       variant="unstyled"
-                      size="none"
+                      size="icon"
                       @click="handleLocate"
-                      class="action-icon song-locate-btn p-2"
+                      class="action-icon song-locate-btn"
                       tooltip="定位当前播放"
                     >
                       <Icon :icon="iconCurrentLocation" width="18" height="18" />

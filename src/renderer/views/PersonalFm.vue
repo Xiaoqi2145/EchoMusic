@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import Tooltip from '@/components/ui/Tooltip.vue';
+import { vTooltip } from '@/components/ui/tooltip';
+import { watchUserSession } from '@/utils/watchUserSession';
 
 defineOptions({ name: 'personal-fm' });
 import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
@@ -20,7 +21,6 @@ import CustomTabBar from '@/components/ui/CustomTabBar.vue';
 import Cover from '@/components/ui/Cover.vue';
 import Skeleton from '@/components/ui/Skeleton.vue';
 import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
-import { useSettingStore } from '@/stores/setting';
 import { getSongQualityTags } from '@/utils/song';
 import type { PersonalFmMode, PersonalFmSongPoolId } from '@/stores/playlist';
 import type { Song } from '@/models/song';
@@ -30,7 +30,6 @@ const playlistStore = usePlaylistStore();
 const playerStore = usePlayerStore();
 const userStore = useUserStore();
 const themeStore = useThemeStore();
-const settingStore = useSettingStore();
 const personalFmLoading = ref(false);
 const personalFmPreloading = ref(false);
 const personalFmVinylsRef = ref<HTMLElement | null>(null);
@@ -156,8 +155,7 @@ const personalFmCurrentTrackInfoChips = computed(() => {
     track.duration > 0
       ? `${Math.floor(track.duration / 60)}:${String(Math.floor(track.duration % 60)).padStart(2, '0')}`
       : '';
-  const quality =
-    getSongQualityTags(track.relateGoods, settingStore.viperTapeQualityEnabled).at(-1) ?? '';
+  const quality = getSongQualityTags(track.relateGoods).at(-1) ?? '';
 
   if (duration) chips.push(duration);
   if (quality) chips.push(quality);
@@ -413,14 +411,9 @@ const bindVinylsObserver = () => {
     observer.observe(personalFmVinylsRef.value);
   }
 };
-const sessionSources = [
-  () => userStore.isLoggedIn,
-  () => userStore.accountRevision,
-  () => userStore.info?.userid ?? userStore.info?.userId,
-  () => userStore.info?.token,
-];
-watch(sessionSources, invalidateOperations, { flush: 'sync' });
-watch(sessionSources, () => {
+
+watchUserSession(userStore, invalidateOperations, { flush: 'sync' });
+watchUserSession(userStore, () => {
   if (!disposed && active && isLoggedIn.value) void preloadPersonalFmPreview();
 });
 watch(personalFmVinylsRef, bindVinylsObserver);
@@ -470,11 +463,12 @@ onActivated(() => {
           title="私人 FM"
           :coverUrl="personalFmCoverUrl"
           :hasDetails="true"
+          distribute-details
           :expandedHeight="176"
           :collapsedHeight="56"
         >
           <template #details>
-            <div class="flex flex-col gap-2">
+            <div class="contents">
               <div class="text-[13px] font-semibold text-text-secondary">
                 实时推送契合口味的音乐，随反馈动态更新专属歌单。
               </div>
@@ -560,7 +554,7 @@ onActivated(() => {
                   <div class="radio-actions">
                     <Button
                       variant="unstyled"
-                      size="none"
+                      size="icon"
                       class="action-icon radio-dislike"
                       tooltip="不喜欢"
                       :disabled="personalFmLoading || !personalFmCurrentDisc"
@@ -592,27 +586,24 @@ onActivated(() => {
                 </div>
               </div>
               <div v-if="personalFmCurrentDisc" class="radio-current-disc">
-                <Tooltip
-                  :content="`${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`"
+                <button
+                  v-tooltip="
+                    `${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`
+                  "
+                  type="button"
+                  class="radio-vinyl radio-vinyl-current"
+                  :aria-label="`${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`"
+                  @click="handlePlayPersonalFm"
                 >
-                  <template #trigger>
-                    <button
-                      type="button"
-                      class="radio-vinyl radio-vinyl-current"
-                      :aria-label="`${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`"
-                      @click="handlePlayPersonalFm"
-                    >
-                      <div class="radio-vinyl-core" :class="{ 'is-spinning': isPersonalFmPlaying }">
-                        <Cover
-                          :url="personalFmCurrentDisc.coverUrl"
-                          :size="320"
-                          :borderRadius="'50%'"
-                          class="w-full h-full"
-                        />
-                      </div>
-                    </button>
-                  </template>
-                </Tooltip>
+                  <div class="radio-vinyl-core" :class="{ 'is-spinning': isPersonalFmPlaying }">
+                    <Cover
+                      :url="personalFmCurrentDisc.coverUrl"
+                      :size="320"
+                      :borderRadius="'50%'"
+                      class="w-full h-full"
+                    />
+                  </div>
+                </button>
               </div>
               <div v-else-if="isPersonalFmInitialLoading" class="radio-current-disc">
                 <div class="radio-vinyl radio-vinyl-current radio-vinyl-skeleton">
@@ -632,28 +623,23 @@ onActivated(() => {
                 </template>
 
                 <template v-else>
-                  <Tooltip
+                  <button
+                    v-tooltip="`播放 ${track.name} · ${track.artist}`"
                     v-for="(track, index) in personalFmVisibleSideTracks"
                     :key="`${track.id}:${track.hash ?? ''}:${index}`"
-                    :content="`播放 ${track.name} · ${track.artist}`"
+                    type="button"
+                    class="radio-vinyl"
+                    :class="[`radio-vinyl-${index + 1}`]"
+                    :aria-label="`播放 ${track.name} · ${track.artist}`"
+                    @click="handleSelectPersonalFmTrack(track)"
                   >
-                    <template #trigger>
-                      <button
-                        type="button"
-                        class="radio-vinyl"
-                        :class="[`radio-vinyl-${index + 1}`]"
-                        :aria-label="`播放 ${track.name} · ${track.artist}`"
-                        @click="handleSelectPersonalFmTrack(track)"
-                      >
-                        <Cover
-                          :url="track.coverUrl"
-                          :size="320"
-                          :borderRadius="'50%'"
-                          class="w-full h-full"
-                        />
-                      </button>
-                    </template>
-                  </Tooltip>
+                    <Cover
+                      :url="track.coverUrl"
+                      :size="320"
+                      :borderRadius="'50%'"
+                      class="w-full h-full"
+                    />
+                  </button>
                 </template>
               </div>
             </div>
@@ -830,8 +816,6 @@ onActivated(() => {
 }
 
 .radio-dislike {
-  width: 42px;
-  height: 42px;
   flex-shrink: 0;
   border-radius: var(--radius-control);
   display: flex;

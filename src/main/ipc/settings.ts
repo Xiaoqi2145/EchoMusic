@@ -1,10 +1,10 @@
 import { ipcRegistry } from './registry';
+import { showOpenDialogSafely } from './dialogHost';
 import {
   shell,
   app,
   net,
   session,
-  dialog,
   type ClientRequest,
   type IncomingMessage,
   type OpenDialogOptions,
@@ -15,7 +15,7 @@ import fs from 'fs';
 import { execFile } from 'child_process';
 import { dirname, extname, join, resolve, sep, basename } from 'path';
 import { autoUpdater, CancellationToken } from 'electron-updater';
-import { getFonts } from 'font-list';
+
 import { coerce as semverCoerce, gt as semverGt, valid as semverValid } from 'semver';
 import type {
   AppInfoResult,
@@ -37,8 +37,11 @@ import {
   type DownloadCommunityAudioEffectRequest,
   type DownloadCommunityAudioEffectResult,
   type ImportImpulseResponseResult,
+  type ResolveCommunityEffectDurationRequest,
+  type ResolveCommunityEffectDurationResult,
   type SpatialAudioEffectEntry,
 } from '../../shared/audio';
+import { parseWavHeaderDuration } from '../media/wavDuration';
 import type { LogSettings } from '../../shared/logging';
 import { formatUpdateCheckError, isUpdateSignatureError } from '../../shared/updateError';
 import { normalizeUpdateNotes, resolveUpdateNotes } from '../../shared/updateNotes';
@@ -97,6 +100,8 @@ const VPF_MAGIC = Buffer.from('ViPER4WindowsX', 'ascii');
 const VPF_SECTION_SIZES = [0x170, 0x2e4, 0x2e8, 0x31c] as const;
 const MAX_COMMUNITY_AUDIO_PENDING_WRITE_BYTES = 4 * 1024 * 1024;
 const COMMUNITY_AUDIO_DOWNLOAD_TIMEOUT_MS = 30_000;
+// 解析音效时长只需读取 WAV 头部片段；fmt/data 元信息位于文件最前面。
+const COMMUNITY_AUDIO_HEAD_BYTES = 64 * 1024;
 const MAX_COMMUNITY_AUDIO_REDIRECTS = 5;
 const COMMUNITY_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const communityAudioEffectDownloads = new Map<
@@ -405,6 +410,7 @@ const requestCommunityAudioResource = (
   sourceUrl: URL,
   signal: AbortSignal,
   { networkSession }: CommunityAudioNetworkContext,
+  headers?: Record<string, string>,
 ): Promise<CommunityAudioDownloadResponse> =>
   new Promise((resolve, reject) => {
     let settled = false;
@@ -414,6 +420,7 @@ const requestCommunityAudioResource = (
       method: 'GET',
       session: networkSession,
       redirect: 'manual',
+      headers,
     });
 
     const rejectOnce = (error: unknown) => {
@@ -511,6 +518,64 @@ const writeCommunityAudioResource = (
       writeQueue.catch(rejectOnce);
     });
   });
+
+// 仅读取音效资源头部若干字节（Range 请求），用于解析 WAV 时长；
+// 服务器不支持 Range 时会返回 200 全量响应，读满 limit 即提前断开。
+const readCommunityAudioHead = (sourceUrl: URL, limit: number): Promise<Buffer | null> => {
+  const abortController = new AbortController();
+  const timeout = setTimeout(() => abortController.abort(), COMMUNITY_AUDIO_DOWNLOAD_TIMEOUT_MS);
+  return (async () => {
+    try {
+      const networkContext = await getCommunityAudioNetworkContext();
+      const { request, response } = await requestCommunityAudioResource(
+        sourceUrl,
+        abortController.signal,
+        networkContext,
+        { Range: `bytes=0-${limit - 1}` },
+      );
+      const statusCode = response.statusCode ?? 0;
+      if (statusCode !== 206 && statusCode !== 200) {
+        request.abort();
+        return null;
+      }
+      return await new Promise<Buffer>((resolve) => {
+        const chunks: Buffer[] = [];
+        let received = 0;
+        const finish = () => {
+          // 拉满即断开；Promise 重复 resolve 无副作用。
+          request.abort();
+          resolve(Buffer.concat(chunks));
+        };
+        response.on('data', (chunk: Buffer) => {
+          chunks.push(chunk);
+          received += chunk.length;
+          if (received >= limit) finish();
+        });
+        response.on('end', finish);
+        response.on('error', finish);
+        request.on('error', finish);
+      });
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  })();
+};
+
+// 依次尝试各资源地址，解析出第一个可用的 WAV 时长（秒）。
+const resolveCommunityEffectDuration = async (urls: string[]): Promise<number | null> => {
+  for (const rawUrl of urls) {
+    // 只校验协议与域名；个别资源地址可能不带音频后缀。
+    const parsed = normalizeCommunityAudioResourceUrl(rawUrl, null, false);
+    if (!parsed) continue;
+    const head = await readCommunityAudioHead(parsed, COMMUNITY_AUDIO_HEAD_BYTES);
+    if (!head) continue;
+    const duration = parseWavHeaderDuration(head);
+    if (duration && Number.isFinite(duration) && duration > 0) return duration;
+  }
+  return null;
+};
 
 const downloadCommunityAudioResourceCandidate = async (
   sourceUrl: URL,
@@ -742,6 +807,22 @@ export const registerSettingsHandlers = ({ getMainWindow, playerRef }: IpcContex
 
   const isDev = !app.isPackaged;
 
+  // CHANGELOG 内容运行期不变，读取成功一次后缓存；失败不缓存，后续事件可重试。
+  let changelogCache: string | null = null;
+  const readChangelogContent = (): string => {
+    if (changelogCache !== null) return changelogCache;
+    const changelogPath = isDev
+      ? join(process.cwd(), 'CHANGELOG.md')
+      : join(process.resourcesPath, 'CHANGELOG.md');
+    try {
+      const content = fs.readFileSync(changelogPath, 'utf-8');
+      changelogCache = content;
+      return content;
+    } catch {
+      return '';
+    }
+  };
+
   // 更新状态的单一可信来源（供渲染层在重新打开弹窗时恢复进度）
   let lastCheckResult: UpdateCheckResult | null = null;
   let downloadState: UpdateDownloadResult = { status: 'idle' };
@@ -869,25 +950,19 @@ export const registerSettingsHandlers = ({ getMainWindow, playerRef }: IpcContex
 
   const readCurrentVersionChangelog = (): string => {
     const version = app.getVersion();
-    const changelogPath = isDev
-      ? join(process.cwd(), 'CHANGELOG.md')
-      : join(process.resourcesPath, 'CHANGELOG.md');
-    try {
-      const content = fs.readFileSync(changelogPath, 'utf-8');
-      // 提取顶部声明（第一个 ## 之前，去掉 # 标题行）
-      const headerMatch = content.match(/^([\s\S]*?)(?=\n## \[)/);
-      const header = (headerMatch?.[1] || '').replace(/^#\s+.*$/gm, '').trim();
-      // 提取当前版本的内容（包含 ## 标题行）
-      const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const versionMatch = content.match(
-        new RegExp(`(## \\[${escaped}\\][^\\n]*\\n[\\s\\S]*?)(?=\\n## \\[|$)`),
-      );
-      const versionBody = versionMatch?.[1]?.trim() || '';
-      if (!header && !versionBody) return '';
-      return [header, versionBody].filter(Boolean).join('\n\n');
-    } catch {
-      return '';
-    }
+    const content = readChangelogContent();
+    if (!content) return '';
+    // 提取顶部声明（第一个 ## 之前，去掉 # 标题行）
+    const headerMatch = content.match(/^([\s\S]*?)(?=\n## \[)/);
+    const header = (headerMatch?.[1] || '').replace(/^#\s+.*$/gm, '').trim();
+    // 提取当前版本的内容（包含 ## 标题行）
+    const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const versionMatch = content.match(
+      new RegExp(`(## \\[${escaped}\\][^\\n]*\\n[\\s\\S]*?)(?=\\n## \\[|$)`),
+    );
+    const versionBody = versionMatch?.[1]?.trim() || '';
+    if (!header && !versionBody) return '';
+    return [header, versionBody].filter(Boolean).join('\n\n');
   };
 
   const sendToRenderer = (channel: string, data: unknown) => {
@@ -1104,21 +1179,11 @@ export const registerSettingsHandlers = ({ getMainWindow, playerRef }: IpcContex
   // --- IPC handlers ---
   ipcRegistry.registerHandler('app:get-info', () => getAppInfo());
 
-  ipcRegistry.registerHandler('app:get-changelog', () => {
-    const changelogPath = isDev
-      ? join(process.cwd(), 'CHANGELOG.md')
-      : join(process.resourcesPath, 'CHANGELOG.md');
-    try {
-      return fs.readFileSync(changelogPath, 'utf-8');
-    } catch {
-      return '';
-    }
-  });
+  ipcRegistry.registerHandler('app:get-changelog', () => readChangelogContent());
 
   ipcRegistry.registerHandler(
     'audio:import-impulse-response',
     async (): Promise<ImportImpulseResponseResult> => {
-      const win = getMainWindow();
       const options: OpenDialogOptions = {
         title: '导入音效文件',
         properties: ['openFile', 'multiSelections'],
@@ -1144,9 +1209,7 @@ export const registerSettingsHandlers = ({ getMainWindow, playerRef }: IpcContex
           { name: 'All Files', extensions: ['*'] },
         ],
       };
-      const result = win
-        ? await dialog.showOpenDialog(win, options)
-        : await dialog.showOpenDialog(options);
+      const result = await showOpenDialogSafely(options);
 
       if (result.canceled || result.filePaths.length === 0) {
         return { canceled: true };
@@ -1182,6 +1245,20 @@ export const registerSettingsHandlers = ({ getMainWindow, playerRef }: IpcContex
       _event,
       payload: DownloadCommunityAudioEffectRequest,
     ): Promise<DownloadCommunityAudioEffectResult> => downloadCommunityAudioEffect(payload),
+  );
+
+  ipcRegistry.registerHandler(
+    'audio:resolve-community-effect-duration',
+    async (
+      _event,
+      payload: ResolveCommunityEffectDurationRequest,
+    ): Promise<ResolveCommunityEffectDurationResult> => {
+      const urls = Array.isArray(payload?.urls)
+        ? payload.urls.filter((url): url is string => typeof url === 'string' && !!url)
+        : [];
+      const duration = await resolveCommunityEffectDuration(urls);
+      return duration ? { duration } : {};
+    },
   );
 
   ipcRegistry.registerHandler('audio:delete-audio-effect', async (_event, filePath: string) => {
@@ -1541,6 +1618,8 @@ export const registerSettingsHandlers = ({ getMainWindow, playerRef }: IpcContex
   // 获取系统全部字体
   ipcRegistry.registerHandler('get-all-fonts', async () => {
     try {
+      // font-list 依赖原生枚举，仅在用户打开字体设置时惰性加载，避免启动开销
+      const { getFonts } = await import('font-list');
       const fonts = await getFonts({ disableQuoting: true });
       return fonts;
     } catch (error) {

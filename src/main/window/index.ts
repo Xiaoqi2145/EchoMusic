@@ -13,6 +13,7 @@ import {
 import { BrowserWindow, shell, app, nativeTheme, powerSaveBlocker, screen } from 'electron';
 import { join } from 'path';
 import { normalizeClosePreferences, type ThemeMode } from '../../shared/app';
+import { normalizeDevToolsDebugPort } from '../../shared/devTools';
 import {
   getMainAppSettings,
   setMainAppSetting,
@@ -23,6 +24,7 @@ import { isPluginRendererGoneFailureReason, reportPluginRendererFailure } from '
 import { ipcRegistry } from '../ipc/registry';
 import { applyWindowAppIcon, resolveWindowIconPath } from '../appIcons';
 import { logMainMemory } from '../diagnostics/memory';
+import { installWindowBackgroundThrottling } from '../windowBackgroundThrottling';
 import { resolveMainWindowPlacement, resolveWaylandWindowSize } from '../windowSizing';
 import { isWaylandWindowingBackend } from '../../shared/windowing';
 import { trackMainWindowState } from './state';
@@ -36,6 +38,7 @@ import { applyMacWindowBackground } from './macComposition';
 import { getMainWindowChrome } from './chrome';
 import { createHyprlandBackgroundController } from './hyprlandBackground';
 import { installWindowZoom, registerWindowZoomHandlers } from './zoom';
+import { waitForMainWindowStartup } from './startup';
 import {
   installWindowFullscreen,
   installWindowFullscreenShortcut,
@@ -79,9 +82,17 @@ let systemSuspended = false;
 let powerSaveBlockerId = -1;
 
 // 启动时同步开机自启动状态，确保注册表与设置一致
-app.setLoginItemSettings({ openAtLogin: initialSettings.autoLaunch });
+// dev 模式下 Electron.app 为临时构建产物且未签名，macOS 会拒绝注册登录项，跳过避免报错
+if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: initialSettings.autoLaunch });
 
 let win: BrowserWindow | null = null;
+let mainWindowStartup: Promise<void> | null = null;
+let initialMaximizePending = false;
+const applyInitialMaximize = () => {
+  if (!initialMaximizePending || !canUseMainWindow(win)) return;
+  initialMaximizePending = false;
+  win.maximize();
+};
 let isQuitting = false;
 let windowPresentationRevision = 0;
 let cancelPendingBackgroundClose = () => {};
@@ -118,15 +129,18 @@ export async function prepareWindowPresentation() {
 
 export async function showMainWindow(focus = true, forceRaise = false) {
   if (!canUseMainWindow(win)) return;
+  const mainWindow = win;
   // Publish the requested mode before Dock restoration can trigger app.activate.
   setActiveWindowMode('main');
   const canPresent = await prepareWindowPresentation();
-  if (!canPresent() || !canUseMainWindow(win)) return;
+  await mainWindowStartup;
+  if (!canPresent() || !canUseMainWindow(win) || win !== mainWindow) return;
 
   const wasVisible = win.isVisible();
   const wasMinimized = win.isMinimized();
   const wasFocused = win.isFocused();
 
+  applyInitialMaximize();
   if (wasMinimized) {
     win.restore();
   }
@@ -141,7 +155,12 @@ export async function showMainWindow(focus = true, forceRaise = false) {
 
   if (forceRaise || !wasVisible || wasMinimized || !wasFocused) {
     win.moveTop();
-    if (focus) win.focus();
+    if (focus) {
+      win.focus();
+      // macOS 的 show/moveTop/focus 都不会激活处于后台的应用，从托盘唤起时
+      // 窗口会一直压在当前活跃应用的窗口之下，必须显式抢激活才能置前。
+      if (process.platform === 'darwin') app.focus({ steal: true });
+    }
   }
 }
 
@@ -152,16 +171,26 @@ export function quitApplication() {
 
 export function requestMainWindowClose() {
   if (!canUseMainWindow(win)) return;
-  windowPresentationRevision++;
-  cancelPendingBackgroundClose();
 
   if (isQuitting || closePreferences.closeBehavior === 'exit') {
+    windowPresentationRevision++;
+    cancelPendingBackgroundClose();
     quitApplication();
     return;
   }
 
+  hideMainWindowToBackground();
+}
+
+// 隐藏主窗口；关闭行为为「最小化到托盘」时按偏好进入 macOS 后台模式。
+export function hideMainWindowToBackground() {
+  if (!canUseMainWindow(win)) return;
+  windowPresentationRevision++;
+  cancelPendingBackgroundClose();
+
   if (
     process.platform !== 'darwin' ||
+    closePreferences.closeBehavior !== 'tray' ||
     (!closePreferences.hideDockInBackground && !closePreferences.hideMenuBarInBackground)
   ) {
     hideMainWindow();
@@ -381,7 +410,8 @@ export const registerMainWindowPreferenceHandlers = () => {
 
   ipcRegistry.registerListener('update-auto-launch', (_event, enabled: boolean) => {
     setMainAppSetting('autoLaunch', enabled);
-    app.setLoginItemSettings({ openAtLogin: enabled });
+    // dev 模式下跳过登录项注册（未签名 app 必然被 macOS 拒绝），仅持久化设置
+    if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: enabled });
   });
 
   ipcRegistry.registerListener('update-power-save-blocker', (_event, payload) => {
@@ -394,6 +424,11 @@ export const registerMainWindowPreferenceHandlers = () => {
   ipcRegistry.registerListener('update-devtools-enabled', (_event, enabled: boolean) => {
     devToolsEnabled = enabled;
     setMainAppSetting('devToolsEnabled', enabled);
+  });
+
+  ipcRegistry.registerListener('update-devtools-debug-port', (_event, port: number) => {
+    // 渲染进程传入的值不可信，持久化前统一归一化
+    setMainAppSetting('devToolsDebugPort', normalizeDevToolsDebugPort(port));
   });
 };
 
@@ -440,6 +475,9 @@ export async function createWindow() {
     minWidth: placement.minWidth,
     minHeight: placement.minHeight,
     show: false, // 初始不显示，防止白屏
+    // Never-shown tray/background windows must be hidden to Chromium as well.
+    // Startup waits for Vue's mounted DOM instead of a hidden first paint.
+    paintWhenInitiallyHidden: false,
     backgroundColor: windowBackground.enabled ? '#00000000' : initialBgColor,
     ...getMainWindowChrome(process.platform),
     // Electron's WS_THICKFRAME option is Windows-only, independent of materials.
@@ -476,11 +514,12 @@ export async function createWindow() {
       enableWebSQL: false,
       webSecurity: false, // 禁用 CORS 限制
       allowRunningInsecureContent: true, // 允许混合内容
-      backgroundThrottling: true,
+      backgroundThrottling: true, // Initial hidden state; show/hide policy is installed below.
       zoomFactor: zoomLevelToFactor(normalizeZoomLevel(getMainAppSettings().windowZoomLevel)),
       devTools: devToolsEnabled, // 控制是否允许打开开发者工具
     },
   });
+  installWindowBackgroundThrottling(win);
   // Windows cannot give a transparent window WS_THICKFRAME (Windows 10 clear/frost).
   // Electron then emulates fullscreen and maximize with SetBounds: isFullScreen()
   // stays false and native maximize requests can be swallowed.
@@ -496,6 +535,25 @@ export async function createWindow() {
     win.setBounds(placement.bounds);
   }
   const mainWindow = win;
+  initialMaximizePending = rememberWindowSize && initialWindowState.isMaximized === true;
+  const startupPresentationRevision = windowPresentationRevision;
+  mainWindowStartup = waitForMainWindowStartup(mainWindow, () => {
+    flushPersistWindowState();
+    void logMainMemory('main window:page-mounted');
+    if (
+      mainWindow === win &&
+      !isQuitting &&
+      windowPresentationRevision === startupPresentationRevision &&
+      !initialSettings.startMinimized &&
+      !isMacBackgroundMode() &&
+      getActiveWindowMode() !== 'mini'
+    ) {
+      applyInitialMaximize();
+      mainWindow.show();
+      void logMainMemory('main window:after show');
+    }
+  });
+
   if (windowBackgroundStrategy === 'hyprland') {
     hyprlandBackgroundController = createHyprlandBackgroundController(mainWindow);
   }
@@ -505,7 +563,8 @@ export async function createWindow() {
   });
   windowStateTracker = trackMainWindowState(win, {
     initial: initialWindowState,
-    enabled: () => rememberWindowSize,
+    // Keep saved maximization while startup remains hidden and maximize is deferred.
+    enabled: () => rememberWindowSize && !initialMaximizePending,
     save: (state) => setMainAppSetting('windowState', state),
     supportsPosition: !usesWayland,
     macOS: process.platform === 'darwin',
@@ -520,26 +579,8 @@ export async function createWindow() {
   applyWindowAppIcon(win);
   await logMainMemory('createWindow:after window icon');
 
-  if (rememberWindowSize && initialWindowState.isMaximized === true) {
-    win.maximize();
-    await logMainMemory('createWindow:after maximize');
-  }
-
-  // 当窗口准备好显示时再展示，优雅解决启动白屏
-  // 如果启用了启动时最小化，则不自动显示窗口，由用户通过托盘恢复
-  win.once('ready-to-show', () => {
-    flushPersistWindowState();
-    void logMainMemory('main window:ready-to-show');
-    if (!initialSettings.startMinimized && !isMacBackgroundMode()) {
-      win?.show();
-      void logMainMemory('main window:after show');
-    }
-    // The native surface address is only reliable after the window has been
-    // created by the compositor; retry the selected blur mode at this point.
-    syncHyprlandBackground();
-  });
-  // Hide/show can recreate the Hyprland client property while the saved
-  // setting stays unchanged. Re-apply it after every map, without delaying show.
+  // The native surface address is reliable after mapping, not before first paint.
+  // Hide/show can also recreate its property; re-apply after every map.
   win.on('show', () => syncHyprlandBackground(true));
   win.on('leave-full-screen', () => {
     if (isMacBackgroundMode()) {

@@ -27,11 +27,7 @@ export interface PluginAudioSourceTransformContext extends PluginAudioSourceReso
 }
 
 export type PluginAudioSourceResolveResult =
-  | string
-  | Partial<ResolvedAudioSource>
-  | null
-  | undefined
-  | false;
+  string | Partial<ResolvedAudioSource> | null | undefined | false;
 
 /**
  * null/undefined 表示保持当前候选，false 表示拒绝当前候选并继续播放器兜底链。
@@ -83,7 +79,9 @@ const normalizeAudioQuality = (value: unknown): AudioQualityValue | null =>
   value === '320' ||
   value === 'flac' ||
   value === 'high' ||
-  value === 'viper_tape'
+  value === 'viper_tape' ||
+  value === 'viper_clear' ||
+  value === 'viper_atmos'
     ? value
     : null;
 

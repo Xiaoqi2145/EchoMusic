@@ -57,7 +57,8 @@ export const useThemeStore = defineStore('appearance', {
     preview: null as AppearancePreference | null,
     systemDark: window.matchMedia('(prefers-color-scheme: dark)').matches,
     coverColor: DEFAULT_ACCENT,
-    customBackgroundSample: { source: '', color: '' },
+    coverColorReady: false,
+    customBackgroundSample: { source: '', color: '', key: '' },
   }),
   getters: {
     activePreferences: (state): AppearancePreference => state.preview ?? state.preferences,
@@ -80,7 +81,11 @@ export const useThemeStore = defineStore('appearance', {
       );
     },
     resolvedColors(): ResolvedThemeColors {
-      return resolveThemeColors(this.themeDefinition, this.variantIsDark);
+      return resolveThemeColors(
+        this.themeDefinition,
+        this.variantIsDark,
+        this.effectiveThemeKey === CUSTOM_THEME_KEY ? this.variantIsDark : undefined,
+      );
     },
     isDark(): boolean {
       return this.resolvedColors.dark;
@@ -98,10 +103,8 @@ export const useThemeStore = defineStore('appearance', {
     },
     themeDefinition(): AppThemeAppearance {
       const entry = this.currentTheme;
-      const paletteDark =
-        entry.key === CUSTOM_THEME_KEY
-          ? usesLightForeground(this.override.background.textColor)
-          : this.variantIsDark;
+      // A custom foreground must not regenerate the artwork tint or panel palette.
+      const paletteDark = this.variantIsDark;
       let base = entry.variants[paletteDark ? 'dark' : 'light'];
       try {
         const result = entry.settings?.validate?.(this.themeSettings);
@@ -128,6 +131,7 @@ export const useThemeStore = defineStore('appearance', {
       const imagePalette =
         entry.key === CUSTOM_THEME_KEY &&
         sample.source === this.backgroundImage &&
+        sample.key === this.backgroundSampleKey &&
         validColor(sample.color)
           ? paletteFromSeed(sample.color, paletteDark)
           : null;
@@ -148,6 +152,7 @@ export const useThemeStore = defineStore('appearance', {
         ...base,
         tokens,
         ...(generated ? { accent: this.override.palette.color } : {}),
+        ...(entry.key === CUSTOM_THEME_KEY ? { accent: this.override.background.accentColor } : {}),
       };
       return definition;
     },
@@ -175,13 +180,41 @@ export const useThemeStore = defineStore('appearance', {
           : (this.appearance.accent ?? DEFAULT_THEME_ACCENT);
     },
     accentColor(): string {
-      return this.accentMode === 'theme'
+      return this.accentMode === 'theme' ||
+        (this.effectiveThemeKey === CUSTOM_THEME_KEY && this.accentMode === 'custom')
         ? this.sourceColor
-        : getNormalizedAccent(this.sourceColor, this.isDark);
+        : getNormalizedAccent(this.sourceColor, this.accentIsDark);
+    },
+    backgroundSampleKey(): string {
+      return JSON.stringify([this.backgroundImage, this.override.background.crop]);
+    },
+    artworkBackdrop(): string | undefined {
+      const sample = this.customBackgroundSample;
+      if (this.effectiveThemeKey !== CUSTOM_THEME_KEY || !this.backgroundImage) return undefined;
+      if (
+        sample.source !== this.backgroundImage ||
+        sample.key !== this.backgroundSampleKey ||
+        !validColor(sample.color)
+      )
+        return undefined;
+      return mixColor(
+        sample.color,
+        this.resolvedColors.tokens.shell,
+        this.override.background.shade / 100,
+      );
+    },
+    accentIsDark(): boolean {
+      if (this.effectiveThemeKey !== CUSTOM_THEME_KEY || !this.backgroundImage) return this.isDark;
+      if (this.artworkBackdrop) return !usesLightForeground(this.artworkBackdrop);
+      // Before sampling completes, use the artwork's chosen foreground.
+      return usesLightForeground(this.override.background.textColor);
     },
     accentTextColor(): string {
-      return createAccentPaletteFromPrimary(this.accentColor, this.isDark, this.accentSurfaces)
-        .primaryText;
+      return createAccentPaletteFromPrimary(
+        this.accentColor,
+        this.accentIsDark,
+        this.accentSurfaces,
+      ).primaryText;
     },
     accentSurfaces(): string[] {
       const atmosphere = this.activePreferences.atmosphere;
@@ -193,6 +226,8 @@ export const useThemeStore = defineStore('appearance', {
               opacity: ((this.isDark ? 0.3 : 0.32) * clamp(atmosphere.strength, 20, 200)) / 100,
             }
           : undefined,
+        this.panelOpacity,
+        this.artworkBackdrop,
       );
     },
     onAccentColor(): string {
@@ -208,6 +243,9 @@ export const useThemeStore = defineStore('appearance', {
     floatingSurfaceFrosted(): boolean {
       return this.activePreferences.floatingSurfaceFrosted;
     },
+    panelOpacity(): number {
+      return clamp(this.activePreferences.panelOpacity, 0, 100);
+    },
     surfaceVariables(): Record<string, string> {
       const base: Record<string, string> = {};
       for (const surface of ['main', 'sidebar', 'player', 'card', 'elevated', 'dialog'])
@@ -215,6 +253,8 @@ export const useThemeStore = defineStore('appearance', {
       if (this.currentTheme.pluginId === 'host') Object.assign(base, legacySurfaceVariables.value);
       for (const surface of ['main', 'sidebar', 'player'])
         base[`--surface-${surface}-opacity`] = `${PANEL_MATERIAL.opacity}%`;
+      base['--surface-main-opacity'] = `${this.panelOpacity}%`;
+      base['--surface-player-opacity'] = `${this.panelOpacity}%`;
       base['--surface-backdrop-filter'] = 'none';
       base['--surface-player-backdrop-filter'] = base['--surface-backdrop-filter'];
       return base;
@@ -224,9 +264,19 @@ export const useThemeStore = defineStore('appearance', {
     },
   },
   actions: {
-    setCustomBackgroundSample(source: string, color: string | null) {
-      if (this.effectiveThemeKey !== CUSTOM_THEME_KEY || source !== this.backgroundImage) return;
-      this.customBackgroundSample = { source, color: color && validColor(color) ? color : '' };
+    setCustomBackgroundSample(source: string, color: string | null, key?: string) {
+      const sampleKey = key ?? this.backgroundSampleKey;
+      if (
+        this.effectiveThemeKey !== CUSTOM_THEME_KEY ||
+        source !== this.backgroundImage ||
+        sampleKey !== this.backgroundSampleKey
+      )
+        return;
+      this.customBackgroundSample = {
+        source,
+        color: color && validColor(color) ? color : '',
+        key: sampleKey,
+      };
       this.applyCurrent();
     },
     removePluginThemes(pluginId: string) {
@@ -293,7 +343,12 @@ export const useThemeStore = defineStore('appearance', {
     setCustomBackground(image: string) {
       if (!image) throw new Error('请先选择图片');
       this.selectTheme(CUSTOM_THEME_KEY);
-      this.updateOverride({ background: { ...this.override.background, source: 'image', image } });
+      this.updateOverride({
+        background: { ...this.override.background, source: 'image', image, crop: null },
+      });
+    },
+    setPanelOpacity(value: number) {
+      this.updateGeneralPreferences({ panelOpacity: clamp(value, 0, 100) });
     },
     updateOverride(patch: Partial<ThemeOverride>) {
       if (patch.background && this.desiredThemeKey !== CUSTOM_THEME_KEY)
@@ -313,6 +368,7 @@ export const useThemeStore = defineStore('appearance', {
         accent: defaults.accent,
         atmosphere: defaults.atmosphere,
         transparency: defaults.transparency,
+        panelOpacity: defaults.panelOpacity,
         windowFrosted: defaults.windowFrosted,
         floatingSurfaceFrosted: defaults.floatingSurfaceFrosted,
       });
@@ -360,12 +416,7 @@ export const useThemeStore = defineStore('appearance', {
         'echo-surface-translucent',
         Object.values(this.surfaceVariables).some((value) => value !== '100%' && value !== 'none'),
       );
-      applyAccentToRoot(
-        this.sourceColor,
-        this.isDark,
-        this.accentMode === 'theme',
-        this.accentSurfaces,
-      );
+      applyAccentToRoot(this.accentColor, this.accentIsDark, true, this.accentSurfaces);
       const atmos = this.activePreferences.atmosphere;
       const enabled = atmos.source === 'cover';
       const strength = clamp(atmos.strength, 20, 200);
@@ -390,6 +441,7 @@ export const useThemeStore = defineStore('appearance', {
     },
     async refreshCoverColor(coverUrl: CoverColorSource): Promise<string | null> {
       const seq = ++coverColorRequestSeq;
+      this.coverColorReady = false;
       coverColorAbortController?.abort();
       const abortController = new AbortController();
       coverColorAbortController = abortController;
@@ -419,6 +471,7 @@ export const useThemeStore = defineStore('appearance', {
 
       if (coverColorAbortController === abortController) coverColorAbortController = null;
       this.coverColor = extracted || DEFAULT_ACCENT;
+      this.coverColorReady = Boolean(extracted);
       this.applyCurrent();
       return this.coverColor;
     },

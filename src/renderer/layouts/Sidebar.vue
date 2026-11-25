@@ -1,8 +1,12 @@
 <script setup lang="ts">
+import { vTooltip } from '@/components/ui/tooltip';
+import { watchUserSession } from '@/utils/watchUserSession';
+
 import { computed, onMounted, ref, useAttrs, watch } from 'vue';
 import type { Component } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import Avatar from '@/components/ui/Avatar.vue';
+import UserAvatar from '@/components/profile/UserAvatar.vue';
+import { getAccountIdentity } from '@/utils/userIdentity';
 import Button from '@/components/ui/Button.vue';
 import Cover from '@/components/ui/Cover.vue';
 import Dialog from '@/components/ui/Dialog.vue';
@@ -21,6 +25,8 @@ import SidebarAccountPopover from './SidebarAccountPopover.vue';
 import SidebarTools from './SidebarTools.vue';
 import {
   resolveSidebarLayout,
+  SIDEBAR_PLAYLIST_SECTION_ID,
+  isSidebarPlaylistVisible,
   type SidebarLayoutItem,
   type SidebarLayoutSection,
 } from './sidebarLayout';
@@ -39,11 +45,13 @@ import {
   iconTrash,
   iconChevronDown,
   iconArrowsSort,
+  iconHeadphones,
 } from '@/icons';
 import type { PlaylistMeta } from '@/models/playlist';
 import { usePlaylistStore } from '@/stores/playlist';
 import { orderByPlaylistPosition } from '@/utils/playlistOrder';
 import { useUserStore } from '@/stores/user';
+import { getAccountVipStatus, getPrimaryVipBadge } from '@/utils/accountVip';
 import { usePlaylistCoversStore } from '@/stores/playlistCovers';
 import { useToastStore } from '@/stores/toast';
 import { useSettingStore } from '@/stores/setting';
@@ -71,30 +79,11 @@ const importTaskStore = useImportTaskStore();
 
 const isLoggedIn = computed(() => userStore.isLoggedIn);
 const userInfo = computed(() => userStore.info);
+const userIdentity = computed(() => getAccountIdentity(isLoggedIn.value ? userInfo.value : null));
 
-interface VipLevelInfo {
-  product_type?: string;
-  is_vip?: number;
-  vip_begin_time?: string | number;
-  vip_end_time?: string | number;
-}
-
-interface VipInfoState {
-  busi_vip?: VipLevelInfo[];
-  [key: string]: unknown;
-}
-
-const vipInfo = computed<VipInfoState>(
-  () => (userInfo.value?.extendsInfo?.vip as VipInfoState | undefined) || {},
+const vipBadge = computed(() =>
+  getPrimaryVipBadge(getAccountVipStatus(userInfo.value?.extendsInfo?.vip)),
 );
-const busiVip = computed<VipLevelInfo[]>(() => vipInfo.value?.busi_vip || []);
-const svip = computed(() => busiVip.value.find((v) => v.product_type === 'svip' && v.is_vip === 1));
-const tvip = computed(() => busiVip.value.find((v) => v.product_type === 'tvip' && v.is_vip === 1));
-const vipBadge = computed(() => {
-  if (svip.value) return 'svip';
-  if (tvip.value) return 'tvip';
-  return 'novip';
-});
 
 const activePlaylistTab = ref(0);
 const showCreateDialog = ref(false);
@@ -125,6 +114,7 @@ const iconMap = {
   cloud: iconCloud,
   heart: iconHeart,
   'shopping-bag': iconShoppingBag,
+  headphones: iconHeadphones,
 } as const;
 
 type BuiltinSidebarIcon = keyof typeof iconMap;
@@ -181,6 +171,14 @@ const builtinSidebarSections = [
         builtinIcon: 'compass',
         order: 20,
       },
+      {
+        id: 'free-listen',
+        key: 'free-listen',
+        title: '免费听',
+        path: '/main/free-listen',
+        builtinIcon: 'headphones',
+        order: 30,
+      },
     ],
   },
   {
@@ -233,7 +231,8 @@ const builtinSidebarSections = [
   },
 ] satisfies SidebarSection[];
 
-const DEFAULT_PLAYLIST_SECTION_ID = 'created-playlist-defaults';
+const DEFAULT_PLAYLIST_SECTION_ID = SIDEBAR_PLAYLIST_SECTION_ID;
+const playlistAreaVisible = computed(() => isSidebarPlaylistVisible(settingStore.sidebarLayout));
 const DEFAULT_PLAYLIST_KEY = 'playlist:created:default';
 const LIKED_PLAYLIST_KEY = 'playlist:created:liked';
 
@@ -341,7 +340,7 @@ const rawMenuGroups = computed<SidebarSection[]>(() => {
     sections.set(section.id, {
       ...section,
       items: section.items.filter(
-        (item) => !['home', 'explore', 'personal-fm', 'purchased'].includes(item.id),
+        (item) => !['home', 'explore', 'free-listen', 'personal-fm', 'purchased'].includes(item.id),
       ),
     });
   }
@@ -472,7 +471,7 @@ const visibleCreatedPinnedPlaylists = computed(() =>
   createdPlaylists.value.pinned.filter((playlist) => !isDefaultPlaylistHidden(playlist)),
 );
 
-const defaultPlaylistEditSection = computed<SidebarSection | null>(() => {
+const playlistEditSection = computed<SidebarSection>(() => {
   const items = createdPlaylists.value.pinned
     .map((playlist, index): SidebarMenuItem | null => {
       const key = getDefaultPlaylistLayoutKey(playlist);
@@ -487,10 +486,9 @@ const defaultPlaylistEditSection = computed<SidebarSection | null>(() => {
       };
     })
     .filter((item): item is SidebarMenuItem => Boolean(item));
-  if (!items.length) return null;
   return {
     id: DEFAULT_PLAYLIST_SECTION_ID,
-    title: '固定歌单',
+    title: '歌单',
     order: 1000,
     lockedOrder: true,
     collapsible: false,
@@ -505,8 +503,7 @@ const editableMenuGroups = computed(() => {
     ...section,
     title: section.id === 'library' ? '音乐菜单' : section.title,
   }));
-  const playlistSection = defaultPlaylistEditSection.value;
-  if (!playlistSection) return sections;
+  const playlistSection = playlistEditSection.value;
   return [
     ...sections,
     ...resolveSidebarLayout([playlistSection], settingStore.sidebarLayout, {
@@ -694,7 +691,7 @@ const handleRemovePlaylist = async () => {
 
     if (shouldNavigateAway) {
       try {
-        await router.push('/main/home');
+        await router.push('/main');
       } catch {
         toastStore.navigateFailed();
       }
@@ -750,16 +747,13 @@ onMounted(() => {
   syncCloudData();
 });
 
-watch(
-  () => [isLoggedIn.value, currentUserId.value, userStore.accountRevision] as const,
-  ([loggedIn]) => {
-    if (loggedIn) {
-      syncCloudData();
-    } else {
-      playlistStore.userPlaylists = [];
-    }
-  },
-);
+watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
+  if (loggedIn) {
+    syncCloudData();
+  } else {
+    playlistStore.userPlaylists = [];
+  }
+});
 
 watch(
   () => [route.name, route.params.id, playlistStore.userPlaylists.length, currentUserId.value],
@@ -808,119 +802,107 @@ watch(
     <template v-if="collapsed">
       <div class="sidebar-rail flex flex-col flex-1 min-h-0 no-drag">
         <div class="sidebar-rail-top">
-          <Tooltip
-            :content="isLoggedIn ? userInfo?.nickname || '个人主页' : '点击登录账号'"
-            side="right"
+          <Button
+            :tooltip="isLoggedIn ? userInfo?.nickname || '个人中心' : '点击登录账号'"
+            :tooltip-side="'right'"
+            variant="unstyled"
+            size="none"
+            class="sidebar-rail-avatar-btn"
+            :aria-label="isLoggedIn ? '个人中心' : '点击登录账号'"
+            @click="navigateTo(isLoggedIn ? '/main/profile' : '/login')"
           >
-            <template #trigger>
-              <Button
-                variant="unstyled"
-                size="none"
-                class="sidebar-rail-avatar-btn"
-                :aria-label="isLoggedIn ? userInfo?.nickname || '个人主页' : '点击登录账号'"
-                @click="navigateTo(isLoggedIn ? '/main/profile' : '/login')"
-              >
-                <Avatar
-                  :src="isLoggedIn ? userInfo?.pic : ''"
-                  class="w-9 h-9 rounded-full"
-                  error-class="opacity-30"
-                />
-              </Button>
-            </template>
-          </Tooltip>
+            <UserAvatar
+              :src="isLoggedIn ? userInfo?.pic : ''"
+              :size="32"
+              :identity-icon="userIdentity.avatarIcon"
+              :identity-label="userIdentity.avatarLabel"
+              error-class="opacity-30"
+            />
+          </Button>
         </div>
 
         <Scrollbar
           class="sidebar-content no-drag"
-          hide-scrollbar
           :scrollbar-inset="3"
           :content-props="{ class: 'sidebar-rail-scroll-content' }"
         >
           <SidebarShortcuts collapsed />
           <div v-if="visibleRailMenuGroups.length > 0" class="sidebar-rail-nav">
             <template v-for="group in visibleRailMenuGroups" :key="group.id">
-              <Tooltip
-                v-for="item in group.items"
-                :key="item.key"
-                :content="item.title"
-                side="right"
-              >
-                <template #trigger>
+              <template v-for="item in group.items" :key="item.key">
+                <Tooltip v-if="item.railComponent" :content="item.title" side="right">
                   <component
                     :is="item.railComponent"
-                    v-if="item.railComponent"
                     :item="item"
                     :section="group"
                     :collapsed="true"
                   />
-                  <Button
-                    class="action-icon"
-                    v-else
-                    variant="unstyled"
-                    size="none"
-                    :disabled="isMenuItemDisabled(item)"
-                    :aria-label="item.title"
-                    :class="[
-                      'sidebar-rail-item',
-                      isMenuItemDisabled(item)
-                        ? 'is-disabled'
-                        : isMenuItemActive(item)
-                          ? 'is-active'
-                          : '',
-                    ]"
-                    @click="handleMenuClick(item)"
-                  >
-                    <Icon
-                      v-if="item.builtinIcon"
-                      :icon="iconMap[item.builtinIcon]"
-                      width="19"
-                      height="19"
-                    />
-                    <PluginIcon
-                      v-else-if="item.pluginId"
-                      :icon="item.pluginIcon"
-                      width="19"
-                      height="19"
-                    />
-                  </Button>
-                </template>
-              </Tooltip>
+                </Tooltip>
+                <Button
+                  class="action-icon"
+                  :tooltip="item.title"
+                  tooltip-side="right"
+                  v-else
+                  variant="unstyled"
+                  size="icon"
+                  :disabled="isMenuItemDisabled(item)"
+                  :aria-label="item.title"
+                  :class="[
+                    'sidebar-rail-item',
+                    isMenuItemDisabled(item)
+                      ? 'is-disabled'
+                      : isMenuItemActive(item)
+                        ? 'is-active'
+                        : '',
+                  ]"
+                  @click="handleMenuClick(item)"
+                >
+                  <Icon
+                    v-if="item.builtinIcon"
+                    :icon="iconMap[item.builtinIcon]"
+                    width="19"
+                    height="19"
+                  />
+                  <PluginIcon
+                    v-else-if="item.pluginId"
+                    :icon="item.pluginIcon"
+                    width="19"
+                    height="19"
+                  />
+                </Button>
+              </template>
             </template>
           </div>
-          <div class="sidebar-rail-playlists">
+          <div v-if="playlistAreaVisible" class="sidebar-rail-playlists">
             <div
               class="sidebar-rail-tabs"
               :class="activePlaylistTab === 1 ? 'is-favorited' : 'is-created'"
             >
               <span class="sidebar-rail-tab-indicator" aria-hidden="true"></span>
-              <Tooltip content="自建歌单" side="right">
-                <template #trigger>
-                  <Button
-                    class="action-icon"
-                    variant="unstyled"
-                    size="none"
-                    aria-label="自建歌单"
-                    :class="['sidebar-rail-tab', activePlaylistTab === 0 ? 'is-active' : '']"
-                    @click="activePlaylistTab = 0"
-                  >
-                    <Icon :icon="iconPlaylistAdd" width="15" height="15" />
-                  </Button>
-                </template>
-              </Tooltip>
-              <Tooltip content="收藏歌单" side="right">
-                <template #trigger>
-                  <Button
-                    class="action-icon"
-                    variant="unstyled"
-                    size="none"
-                    aria-label="收藏歌单"
-                    :class="['sidebar-rail-tab', activePlaylistTab === 1 ? 'is-active' : '']"
-                    @click="activePlaylistTab = 1"
-                  >
-                    <Icon :icon="iconHeart" width="15" height="15" />
-                  </Button>
-                </template>
-              </Tooltip>
+              <Button
+                :tooltip="'自建歌单'"
+                :tooltip-side="'right'"
+                class="action-icon"
+                variant="unstyled"
+                size="icon"
+                aria-label="自建歌单"
+                :class="['sidebar-rail-tab', activePlaylistTab === 0 ? 'is-active' : '']"
+                @click="activePlaylistTab = 0"
+              >
+                <Icon :icon="iconPlaylistAdd" width="15" height="15" />
+              </Button>
+              <Button
+                :tooltip="'收藏歌单'"
+                :tooltip-side="'right'"
+                class="action-icon"
+                variant="unstyled"
+                size="icon"
+                aria-label="收藏歌单"
+                :class="['sidebar-rail-tab', activePlaylistTab === 1 ? 'is-active' : '']"
+                @click="activePlaylistTab = 1"
+              >
+                <Icon :icon="iconHeart" width="15" height="15" />
+              </Button>
             </div>
 
             <div class="sidebar-rail-playlist-content">
@@ -928,40 +910,31 @@ watch(
                 v-if="isLoggedIn && visibleRailPlaylists.length > 0"
                 class="sidebar-rail-cover-list"
               >
-                <Tooltip
+                <button
+                  v-tooltip="{ content: playlist.name || '歌单', side: 'right' }"
                   v-for="playlist in visibleRailPlaylists"
                   :key="playlist.listid || playlist.id"
-                  :content="playlist.name || '歌单'"
-                  side="right"
+                  type="button"
+                  :aria-label="playlist.name || '歌单'"
+                  :class="['sidebar-rail-cover-btn', isActivePlaylist(playlist) ? 'is-active' : '']"
+                  @click="navigateToPlaylist(playlist)"
                 >
-                  <template #trigger>
-                    <button
-                      type="button"
-                      :aria-label="playlist.name || '歌单'"
-                      :class="[
-                        'sidebar-rail-cover-btn',
-                        isActivePlaylist(playlist) ? 'is-active' : '',
-                      ]"
-                      @click="navigateToPlaylist(playlist)"
-                    >
-                      <Cover
-                        :url="playlistCoversStore.coverFor(playlist, userStore.info?.userid)"
-                        :size="96"
-                        :width="32"
-                        :height="32"
-                        class="sidebar-rail-cover"
-                      />
-                    </button>
-                  </template>
-                </Tooltip>
+                  <Cover
+                    :url="playlistCoversStore.coverFor(playlist, userStore.info?.userid)"
+                    :size="96"
+                    :width="32"
+                    :height="32"
+                    class="sidebar-rail-cover"
+                  />
+                </button>
               </div>
-              <Tooltip v-else-if="!isLoggedIn" content="登录同步云端歌单" side="right">
-                <template #trigger>
-                  <div class="sidebar-rail-empty">
-                    <Icon :icon="iconCloud" width="17" height="17" />
-                  </div>
-                </template>
-              </Tooltip>
+              <div
+                v-tooltip="{ content: '登录同步云端歌单', side: 'right' }"
+                v-else-if="!isLoggedIn"
+                class="sidebar-rail-empty"
+              >
+                <Icon :icon="iconCloud" width="17" height="17" />
+              </div>
             </div>
           </div>
         </Scrollbar>
@@ -976,44 +949,46 @@ watch(
       <div class="sidebar-full-panel flex flex-col flex-1 min-h-0">
         <div class="sidebar-profile shrink-0 no-drag">
           <div class="user-info-card flex items-center transition-colors duration-200">
-            <Tooltip :content="isLoggedIn ? userInfo?.nickname : ''" overflowOnly>
-              <template #trigger>
-                <button
-                  type="button"
-                  class="sidebar-user-link"
-                  @click="navigateTo(isLoggedIn ? '/main/profile' : '/login')"
-                >
-                  <div class="sidebar-profile-avatar">
-                    <Avatar :src="isLoggedIn ? userInfo?.pic : ''" class="w-full h-full" />
-                  </div>
-                  <div class="sidebar-profile-copy">
-                    <span class="sidebar-profile-name" data-tooltip-label>
-                      {{ isLoggedIn ? userInfo?.nickname : '未登录' }}
-                    </span>
-                    <span class="sidebar-profile-meta">
-                      <template v-if="isLoggedIn">
-                        <span class="sidebar-profile-level">Lv.{{ userInfo?.p_grade || 0 }}</span>
-                        <span v-if="vipBadge === 'svip'" class="sidebar-member-badge is-svip"
-                          >SVIP</span
-                        >
-                        <span v-else-if="vipBadge === 'tvip'" class="sidebar-member-badge is-tvip"
-                          >TVIP</span
-                        >
-                        <span v-else class="sidebar-member-badge">NOVIP</span>
-                      </template>
+            <Tooltip :content="isLoggedIn ? userInfo?.nickname : ''"
+              ><button
+                type="button"
+                class="sidebar-user-link"
+                @click="navigateTo(isLoggedIn ? '/main/profile' : '/login')"
+              >
+                <div class="sidebar-profile-avatar">
+                  <UserAvatar
+                    :src="isLoggedIn ? userInfo?.pic : ''"
+                    :identity-icon="userIdentity.avatarIcon"
+                    :identity-label="userIdentity.avatarLabel"
+                  />
+                </div>
+                <div class="sidebar-profile-copy">
+                  <span class="sidebar-profile-name" data-tooltip-label>
+                    {{ isLoggedIn ? userInfo?.nickname : '未登录' }}
+                  </span>
+                  <span class="sidebar-profile-meta">
+                    <template v-if="isLoggedIn">
+                      <span class="sidebar-profile-level">Lv.{{ userInfo?.p_grade || 0 }}</span>
+                      <span
+                        v-if="vipBadge"
+                        class="sidebar-member-badge"
+                        :class="`is-${vipBadge.kind}`"
+                        >{{ vipBadge.label }}</span
+                      >
+                      <span v-else class="sidebar-member-badge">NOVIP</span>
+                    </template>
 
-                      <span v-else>点击登录账号</span>
-                    </span>
-                  </div>
-                </button>
-              </template>
-            </Tooltip>
+                    <span v-else>点击登录账号</span>
+                  </span>
+                </div>
+              </button></Tooltip
+            >
             <span class="sidebar-account-divider" aria-hidden="true"></span>
             <SidebarAccountPopover />
           </div>
         </div>
 
-        <Scrollbar class="sidebar-content no-drag" hide-scrollbar :scrollbar-inset="3">
+        <Scrollbar class="sidebar-content no-drag" :scrollbar-inset="3">
           <SidebarShortcuts />
           <div v-if="allMenuGroups.length" class="sidebar-menu-groups">
             <div v-for="group in allMenuGroups" :key="group.id" class="mb-1.5 last:mb-0">
@@ -1097,7 +1072,10 @@ watch(
               </nav>
             </div>
           </div>
-          <div class="sidebar-playlist-header pl-7.5 pr-3 mb-2 flex items-center gap-1.5">
+          <div
+            v-if="playlistAreaVisible"
+            class="sidebar-playlist-header pl-7.5 pr-3 mb-2 flex items-center gap-1.5"
+          >
             <div class="min-w-0 flex flex-1 items-center gap-1">
               <Button
                 variant="unstyled"
@@ -1130,7 +1108,7 @@ watch(
             <div class="flex items-center gap-0.5 shrink-0 pl-0.5">
               <Button
                 variant="unstyled"
-                size="none"
+                size="icon"
                 type="button"
                 class="action-icon sidebar-section-action sidebar-icon-btn"
                 tooltip="调整歌单顺序"
@@ -1141,7 +1119,7 @@ watch(
               </Button>
               <Button
                 variant="unstyled"
-                size="none"
+                size="icon"
                 type="button"
                 class="action-icon sidebar-section-action sidebar-icon-btn"
                 tooltip="刷新歌单"
@@ -1164,7 +1142,7 @@ watch(
                   <template #trigger>
                     <Button
                       variant="unstyled"
-                      size="none"
+                      size="icon"
                       type="button"
                       class="action-icon sidebar-section-action sidebar-icon-btn"
                       tooltip="添加歌单"
@@ -1217,7 +1195,7 @@ watch(
             </div>
           </div>
 
-          <nav v-if="isLoggedIn" class="sidebar-scroll-inner space-y-0.5">
+          <nav v-if="playlistAreaVisible && isLoggedIn" class="sidebar-scroll-inner space-y-0.5">
             <template v-if="activePlaylistTab === 0">
               <!-- 置顶歌单（默认收藏 + 我喜欢） -->
               <div
@@ -1293,7 +1271,7 @@ watch(
                 <Button
                   v-if="canRemovePlaylist(playlist)"
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   type="button"
                   class="action-icon sidebar-playlist-action"
                   :tooltip="isOwnerPlaylist(playlist) ? '删除歌单' : '取消收藏'"
@@ -1344,7 +1322,7 @@ watch(
                 <Button
                   v-if="canRemovePlaylist(playlist)"
                   variant="unstyled"
-                  size="none"
+                  size="icon"
                   type="button"
                   class="action-icon sidebar-playlist-action"
                   tooltip="取消收藏"
@@ -1363,7 +1341,7 @@ watch(
             </template>
           </nav>
 
-          <div v-else class="sidebar-scroll-empty px-3.5 py-8 text-center">
+          <div v-else-if="playlistAreaVisible" class="sidebar-scroll-empty px-3.5 py-8 text-center">
             <span class="text-[12px] font-normal text-text-secondary italic">登录同步云端歌单</span>
           </div>
         </Scrollbar>
@@ -1387,7 +1365,7 @@ watch(
         v-model="newPlaylistName"
         placeholder="请输入歌单名称"
         :show-clear="!isCreatingPlaylist"
-        input-class="h-12 rounded-control px-4 pr-10 text-[14px] font-medium"
+        input-class="font-medium"
       />
       <div
         class="flex items-center justify-between rounded-card bg-[var(--control-muted-bg)] px-4 py-3"
@@ -1402,7 +1380,7 @@ watch(
     <template #footer>
       <Button
         variant="secondary"
-        size="sm"
+        size="default"
         :disabled="isCreatingPlaylist"
         @click="closeCreatePlaylistDialog"
       >
@@ -1410,7 +1388,7 @@ watch(
       </Button>
       <Button
         variant="primary"
-        size="sm"
+        size="default"
         :loading="isCreatingPlaylist"
         :disabled="!newPlaylistName.trim() || !currentUserIdNumber"
         @click="handleCreatePlaylist"
@@ -1431,7 +1409,7 @@ watch(
     <template #footer>
       <Button
         variant="secondary"
-        size="sm"
+        size="default"
         :disabled="isRemovingPlaylist"
         @click="closeRemovePlaylistDialog"
       >
@@ -1439,7 +1417,7 @@ watch(
       </Button>
       <Button
         variant="danger"
-        size="sm"
+        size="default"
         :loading="isRemovingPlaylist"
         @click="handleRemovePlaylist"
       >
@@ -1458,7 +1436,7 @@ watch(
 
 <style scoped>
 .user-info-card {
-  border: 1px solid var(--border-subtle);
+  border: none;
   min-height: 56px;
   border-radius: var(--radius-card);
   background: var(--control-muted-bg);
@@ -1543,6 +1521,7 @@ watch(
 }
 
 .sidebar-playlist-header {
+  --sidebar-section-action-size: 24px;
   margin-top: var(--sidebar-section-gap);
   padding-top: 0;
   padding-bottom: 0;
@@ -1579,19 +1558,19 @@ watch(
 }
 
 .sidebar-rail-avatar-btn {
+  display: grid;
+  place-items: center;
   width: 42px;
   height: 42px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--radius-control);
-  background: var(--control-bg);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--control-muted-bg);
   box-shadow: none;
 }
 
 .sidebar-rail-avatar-btn:hover {
-  background: color-mix(in srgb, var(--color-primary) 10%, transparent);
-  box-shadow: none;
+  background: var(--control-hover-bg);
 }
 
 .sidebar-rail-nav,
@@ -1617,11 +1596,12 @@ watch(
 }
 
 .sidebar-rail-tabs {
+  --button-height: 24px;
   width: 100%;
-  height: 30px;
+  height: calc(var(--button-height) + 6px);
   position: relative;
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 2px;
   padding: 3px;
   margin-bottom: 8px;
@@ -1651,7 +1631,7 @@ watch(
 .sidebar-rail-tab {
   position: relative;
   z-index: 1;
-  height: 24px;
+  width: 100%;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -1826,7 +1806,7 @@ watch(
   width: 36px;
   height: 36px;
   flex: none;
-  overflow: hidden;
+  overflow: visible;
   border-radius: 50%;
   background: var(--control-muted-bg);
 }
@@ -1880,11 +1860,14 @@ watch(
 }
 
 .sidebar-section-action-slot {
-  @apply h-6 w-6 shrink-0;
+  @apply shrink-0;
+  width: var(--sidebar-section-action-size);
+  height: var(--sidebar-section-action-size);
 }
 
 .sidebar-section-action {
-  @apply h-6 w-6 min-w-0 shrink-0 rounded-md flex items-center justify-center;
+  --button-height: var(--sidebar-section-action-size);
+  @apply shrink-0 rounded-md flex items-center justify-center;
   @apply transition-all disabled:opacity-30;
   color: var(--icon-main);
 }
@@ -1908,12 +1891,12 @@ watch(
 }
 
 .sidebar-playlist-action {
-  @apply absolute right-2.5 top-1/2 -translate-y-1/2 h-7 w-7 min-w-0 rounded-lg flex items-center justify-center text-[var(--icon-main)];
+  @apply absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg flex items-center justify-center text-[var(--icon-main)];
   @apply opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto hover:text-red-500 transition-all;
 }
 
 .sidebar-playlist-action:hover {
-  background-color: color-mix(in srgb, var(--color-text-main) 18%, transparent);
+  background-color: transparent;
   box-shadow: none;
 }
 

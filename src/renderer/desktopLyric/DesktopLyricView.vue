@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import Tooltip from '@/components/ui/Tooltip.vue';
-
+import { vTooltip } from '@/components/ui/tooltip';
 import {
   computed,
   nextTick,
@@ -11,7 +10,7 @@ import {
   watch,
   type ComponentPublicInstance,
 } from 'vue';
-import { useRafFn, useWindowSize } from '@vueuse/core';
+import { useWindowSize } from '@vueuse/core';
 import {
   iconLock,
   iconLockOpen,
@@ -35,7 +34,9 @@ import {
   type LyricCharacterPayload,
   type LyricLinePayload,
 } from '../../shared/desktopLyric';
+import { hasWordByWordTiming } from '../../shared/lyrics';
 import { buildFontFamily } from '../../shared/font';
+import { resolveCoverLyricColor } from '../../shared/lyricColor';
 import {
   getPluginLyricEffectClassNames,
   getPluginLyricEffectSummary,
@@ -90,6 +91,8 @@ const reducedMotion = ref(false);
 let cachedYrcElements: HTMLElement[] = [];
 let cachedRubyElements: HTMLElement[] = [];
 let cachedYrcLineKey = '';
+// 副歌词行逐字元素缓存（与主行 cachedYrcElements 同一失效策略：行切换时统一清空）
+const secondaryWordsCache = new Map<string, HTMLElement[]>();
 const lyricTimeline = createLyricTimeline();
 const stableLyricIndex = createStableLyricIndex();
 
@@ -114,13 +117,44 @@ const refreshTimelineState = (options?: { resetStable?: boolean }) => {
   return timelineMs;
 };
 
-// 每帧推进播放游标
-const { pause: pauseSeek, resume: resumeSeek } = useRafFn(() => {
+// 每帧推进播放游标：自管 rAF 并把刷新率限制到 30fps（累计截止调度，长帧不突发补算）。
+// 桌面歌词窗口常驻播放，60/120fps 的逐字 DOM 写入收益甚微而成本线性放大，
+// 与播放页 AmllMode 的限帧标准保持一致。
+const LYRIC_FRAME_INTERVAL_MS = 1000 / 30;
+let seekRafId = 0;
+let seekNextDeadline: number | null = null;
+const seekTick = (timestamp: number) => {
+  seekRafId = 0;
+  if (seekNextDeadline !== null && timestamp + 0.001 < seekNextDeadline) {
+    seekRafId = requestAnimationFrame(seekTick);
+    return;
+  }
+  const deadline = seekNextDeadline ?? timestamp;
+  const intervals = Math.max(
+    1,
+    Math.floor((timestamp - deadline + 0.001) / LYRIC_FRAME_INTERVAL_MS) + 1,
+  );
+  seekNextDeadline = deadline + intervals * LYRIC_FRAME_INTERVAL_MS;
   const timelineMs = refreshTimelineState();
   updateYrcDomManual(timelineMs);
   updateScrollManual(timelineMs);
   notifyLyricEffectHost();
-});
+  // 续帧：自管循环必须自己排下一帧，否则只会被 snapshot 消息里的 resumeSeek
+  // 偶然拉起（约 80ms 一次，实际帧率远低于 30fps 目标）。
+  seekRafId = requestAnimationFrame(seekTick);
+};
+const pauseSeek = () => {
+  if (seekRafId) {
+    cancelAnimationFrame(seekRafId);
+    seekRafId = 0;
+  }
+  seekNextDeadline = null;
+};
+const resumeSeek = () => {
+  if (seekRafId) return;
+  seekNextDeadline = null;
+  seekRafId = requestAnimationFrame(seekTick);
+};
 
 const updateYrcDomManual = (timelineMs: number) => {
   const renderLines = renderLyricLines.value;
@@ -133,7 +167,7 @@ const updateYrcDomManual = (timelineMs: number) => {
   if (activeRenderLine && isYrcLine(activeRenderLine.line)) {
     const key = activeRenderLine.key;
     if (key !== cachedYrcLineKey) {
-      // 重新查找 DOM
+      // 重新查找 DOM；行切换同时使副行逐字元素缓存失效
       const container = lineRefs.get(key);
       if (container) {
         cachedYrcElements = Array.from(container.querySelectorAll('.word'));
@@ -144,6 +178,7 @@ const updateYrcDomManual = (timelineMs: number) => {
         cachedRubyElements = [];
         cachedYrcLineKey = '';
       }
+      secondaryWordsCache.clear();
     }
 
     if (cachedYrcElements.length > 0 || cachedRubyElements.length > 0) {
@@ -195,12 +230,22 @@ const updateYrcDomManual = (timelineMs: number) => {
     cachedYrcLineKey = '';
   }
 
-  // 当前行副歌词逐字填充（翻译/音译，与播放页歌词一致）——不依赖主行是否有逐字数据
-  const secondaryLines = renderLines.filter((line) => line.kind === 'secondary' && line.karaoke);
+  // 当前行副歌词逐字填充（翻译/音译，与播放页歌词一致）——不依赖主行**自己**是否有
+  // 逐字数据，但仍要求主行的时间轴不是估算来的：主行若是估算行，副行的时间跨度也是
+  // 按猜测均分的，填充没有意义。
+  const secondaryLines = renderLines.filter(
+    (line) => line.kind === 'secondary' && line.karaoke && isYrcLine(line.line),
+  );
   for (const secondaryLine of secondaryLines) {
     const secondaryContainer = lineRefs.get(secondaryLine.key);
     if (!secondaryContainer) continue;
-    const secondaryWords = secondaryContainer.querySelectorAll<HTMLElement>('.word');
+    // 与主行 cachedYrcElements 相同的按行缓存：逐帧 querySelectorAll 是
+    // 桌面歌词帧预算的主要浪费点之一；行切换（主行 key 变化）时统一失效。
+    let secondaryWords = secondaryWordsCache.get(secondaryLine.key);
+    if (!secondaryWords) {
+      secondaryWords = Array.from(secondaryContainer.querySelectorAll<HTMLElement>('.word'));
+      secondaryWordsCache.set(secondaryLine.key, secondaryWords);
+    }
     const transChars = secondaryLine.line.characters;
     for (let i = 0; i < secondaryWords.length; i++) {
       const char = transChars[i];
@@ -336,8 +381,21 @@ const lyricsMode = computed(() => {
 const hasTranslation = computed(() => lyrics.value.some((l) => l.translated?.trim()));
 const hasRomanization = computed(() => lyrics.value.some((l) => l.romanized?.trim()));
 const hasSecondary = computed(() => hasTranslation.value || hasRomanization.value);
-const playedColor = computed(() => settings.value?.playedColor ?? '#31cfa1');
-const unplayedColor = computed(() => settings.value?.unplayedColor ?? '#7a7a7a');
+const coverLyricColor = computed(() =>
+  resolveCoverLyricColor(snapshot.value?.playback?.coverColor, 'desktop'),
+);
+const playedColor = computed(
+  () =>
+    (settings.value?.followCoverColor ? coverLyricColor.value : undefined) ??
+    settings.value?.playedColor ??
+    '#31cfa1',
+);
+const unplayedColor = computed(
+  () =>
+    (settings.value?.unplayedFollowCoverColor ? coverLyricColor.value : undefined) ??
+    settings.value?.unplayedColor ??
+    '#7a7a7a',
+);
 const lyricTextShadow = computed(() => {
   switch (settings.value?.shadowStrength ?? 'normal') {
     case 'none':
@@ -542,6 +600,10 @@ const renderLyricLines = computed<RenderLine[]>(() => {
         line: {
           time: current.time,
           text,
+          // 副行的字符时间轴是按主行时长**均分**得来的（见 stores/lyric 的
+          // translatedCharacters）。主行若是估算行，这个跨度本身也是猜的，
+          // 副行再逐字填充就纯属表演，故沿用主行的标记一并整行直显。
+          charactersEstimated: current.charactersEstimated,
           characters: karaoke
             ? chars!.map((c) => ({ ...c }))
             : [
@@ -726,11 +788,16 @@ const updateReducedMotion = () => {
   reducedMotion.value = Boolean(reducedMotionQuery?.matches);
   notifyLyricEffectHost();
 };
-// 判断行是否有逐字数据
-const isYrcLine = (line: LyricLinePayload) => (line.characters?.length ?? 0) > 0;
+// 判断行是否有逐字数据：只认源歌词自带的逐字时间戳，估算时间轴整行直显。
+// 副歌词（翻译/音译）由 makeSecondary 单独造行且不带该标记，因此其逐字填充
+// 仍保持与主行无关的既有行为（见副歌词填充处的说明）。
+const isYrcLine = (line: LyricLinePayload) => hasWordByWordTiming(line);
 // 注音模式：音译逐字标注在主歌词每个字上方（需开启音译、开启注音模式且该行有注音配对时）
 // 竖排布局下注音列无法正确排列，回退到普通副歌词行
 const isRubyLine = (line: LyricLinePayload) => {
+  // 注音需要逐字时间戳：否则每个字上方该标哪个音同样是估算，逐字对齐没有意义。
+  // 估算行退回整行直显，音译仍由独立的副歌词行展示。
+  if (!isYrcLine(line)) return false;
   if (isVerticalLayout.value) return false;
   const mode = lyricsMode.value;
   return (
@@ -747,6 +814,7 @@ const resetLyricDomCache = () => {
   cachedYrcElements = [];
   cachedRubyElements = [];
   cachedYrcLineKey = '';
+  secondaryWordsCache.clear();
 };
 const setLineRef = (el: Element | ComponentPublicInstance | null, key: string) => {
   if (el) lineRefs.set(key, el as HTMLElement);
@@ -1286,109 +1354,93 @@ onBeforeUnmount(() => {
       <div class="header-left" @pointerdown.stop>
         <span class="song-name">{{ songName }} - {{ artistName }}</span>
         <div v-if="hasLyrics" class="offset-controls">
-          <Tooltip :content="`歌词后退 ${offsetStepLabel}`">
-            <template #trigger>
-              <button
-                class="menu-btn"
-                :aria-label="`歌词后退 ${offsetStepLabel}`"
-                @click.stop="adjustLyricOffsetBackward"
-              >
-                <Icon :icon="iconRotateCcw" width="18" height="18" />
-              </button>
-            </template>
-          </Tooltip>
-          <Tooltip :content="`歌词前进 ${offsetStepLabel}`">
-            <template #trigger>
-              <button
-                class="menu-btn"
-                :aria-label="`歌词前进 ${offsetStepLabel}`"
-                @click.stop="adjustLyricOffsetForward"
-              >
-                <Icon :icon="iconRotateCw" width="18" height="18" />
-              </button>
-            </template>
-          </Tooltip>
-          <Tooltip v-if="hasLyrics && currentTrackTimeOffset !== 0" content="重置单曲偏移">
-            <template #trigger>
-              <button class="menu-btn" aria-label="重置单曲偏移" @click.stop="resetLyricOffset">
-                <Icon :icon="iconRefreshCw" width="17" height="17" />
-              </button>
-            </template>
-          </Tooltip>
+          <button
+            v-tooltip="`歌词后退 ${offsetStepLabel}`"
+            class="menu-btn"
+            :aria-label="`歌词后退 ${offsetStepLabel}`"
+            @click.stop="adjustLyricOffsetBackward"
+          >
+            <Icon :icon="iconRotateCcw" width="18" height="18" />
+          </button>
+          <button
+            v-tooltip="`歌词前进 ${offsetStepLabel}`"
+            class="menu-btn"
+            :aria-label="`歌词前进 ${offsetStepLabel}`"
+            @click.stop="adjustLyricOffsetForward"
+          >
+            <Icon :icon="iconRotateCw" width="18" height="18" />
+          </button>
+          <button
+            v-tooltip="'重置单曲偏移'"
+            v-if="hasLyrics && currentTrackTimeOffset !== 0"
+            class="menu-btn"
+            aria-label="重置单曲偏移"
+            @click.stop="resetLyricOffset"
+          >
+            <Icon :icon="iconRefreshCw" width="17" height="17" />
+          </button>
         </div>
       </div>
       <div class="header-center" @pointerdown.stop>
-        <Tooltip content="上一首">
-          <template #trigger>
-            <button class="menu-btn" aria-label="上一首" @click.stop="playPrevious">
-              <Icon :icon="iconStepBack" width="20" height="20" />
-            </button>
-          </template>
-        </Tooltip>
-        <Tooltip :content="isPlaying ? '暂停' : '播放'">
-          <template #trigger>
-            <button
-              class="menu-btn"
-              :aria-label="isPlaying ? '暂停' : '播放'"
-              @click.stop="togglePlayback"
-            >
-              <Icon :icon="isPlaying ? iconPause : iconPlayerPlay" width="20" height="20" />
-            </button>
-          </template>
-        </Tooltip>
-        <Tooltip content="下一首">
-          <template #trigger>
-            <button class="menu-btn" aria-label="下一首" @click.stop="playNext">
-              <Icon :icon="iconStepForward" width="20" height="20" />
-            </button>
-          </template>
-        </Tooltip>
+        <button
+          v-tooltip="'上一首'"
+          class="menu-btn"
+          aria-label="上一首"
+          @click.stop="playPrevious"
+        >
+          <Icon :icon="iconStepBack" width="20" height="20" />
+        </button>
+        <button
+          v-tooltip="isPlaying ? '暂停' : '播放'"
+          class="menu-btn"
+          :aria-label="isPlaying ? '暂停' : '播放'"
+          @click.stop="togglePlayback"
+        >
+          <Icon :icon="isPlaying ? iconPause : iconPlayerPlay" width="20" height="20" />
+        </button>
+        <button v-tooltip="'下一首'" class="menu-btn" aria-label="下一首" @click.stop="playNext">
+          <Icon :icon="iconStepForward" width="20" height="20" />
+        </button>
       </div>
       <div class="header-right" @pointerdown.stop>
-        <Tooltip content="选择歌词">
-          <template #trigger>
-            <button class="menu-btn" aria-label="选择歌词" @click.stop="openLyricSource">
-              <Icon :icon="iconList" width="20" height="20" />
-            </button>
-          </template>
-        </Tooltip>
+        <button
+          v-tooltip="'选择歌词'"
+          class="menu-btn"
+          aria-label="选择歌词"
+          @click.stop="openLyricSource"
+        >
+          <Icon :icon="iconList" width="20" height="20" />
+        </button>
         <div v-if="hasLyrics && hasSecondary" class="tran-group">
-          <Tooltip v-if="hasTranslation" content="翻译">
-            <template #trigger>
-              <button
-                class="menu-btn text-toggle-btn"
-                :class="{ 'is-active': settings?.wantTranslation }"
-                aria-label="翻译"
-                @click.stop="toggleTranslation"
-              >
-                译
-              </button>
-            </template>
-          </Tooltip>
-          <Tooltip v-if="hasRomanization" content="音译">
-            <template #trigger>
-              <button
-                class="menu-btn text-toggle-btn"
-                :class="{ 'is-active': settings?.wantRomanization }"
-                aria-label="音译"
-                @click.stop="toggleRomanization"
-              >
-                音
-              </button>
-            </template>
-          </Tooltip>
+          <button
+            v-tooltip="'翻译'"
+            v-if="hasTranslation"
+            class="menu-btn text-toggle-btn"
+            :class="{ 'is-active': settings?.wantTranslation }"
+            aria-label="翻译"
+            @click.stop="toggleTranslation"
+          >
+            译
+          </button>
+          <button
+            v-tooltip="'音译'"
+            v-if="hasRomanization"
+            class="menu-btn text-toggle-btn"
+            :class="{ 'is-active': settings?.wantRomanization }"
+            aria-label="音译"
+            @click.stop="toggleRomanization"
+          >
+            音
+          </button>
         </div>
-        <Tooltip content="桌面歌词设置">
-          <template #trigger>
-            <button
-              class="menu-btn"
-              aria-label="桌面歌词设置"
-              @click.stop="openDesktopLyricSettings"
-            >
-              <Icon :icon="iconSettings" width="19" height="19" />
-            </button>
-          </template>
-        </Tooltip>
+        <button
+          v-tooltip="'桌面歌词设置'"
+          class="menu-btn"
+          aria-label="桌面歌词设置"
+          @click.stop="openDesktopLyricSettings"
+        >
+          <Icon :icon="iconSettings" width="19" height="19" />
+        </button>
         <button
           v-if="!isLocked || canShowUnlockButton"
           ref="lockButtonRef"

@@ -1,13 +1,16 @@
 <script setup lang="ts">
+import { vTooltip } from '@/components/ui/tooltip';
+import '@/layouts/playerBarActionStrip.css';
 /**
  * 歌词页底部播放控制栏
  * 复刻 PlayerBar 三栏布局：左侧歌曲信息+操作、中间播放控制+进度条、右侧功能按钮
  * 沉浸在页面底部，不浮动
  */
-import { computed, ref, useSlots } from 'vue';
+import { markRaw, computed, ref, useSlots } from 'vue';
 import { useElementSize, useResizeObserver } from '@vueuse/core';
 import type { IconifyIcon } from '@iconify/types';
-import { SliderRoot, SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
+import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
+import SliderRoot from '@/components/ui/SliderRoot.vue';
 import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
@@ -15,13 +18,14 @@ import { useSettingStore } from '@/stores/setting';
 import { useDesktopLyricStore } from '@/desktopLyric/store';
 import { useToastStore } from '@/stores/toast';
 import Button from '@/components/ui/Button.vue';
-import Tooltip from '@/components/ui/Tooltip.vue';
 import Badge from '@/components/ui/Badge.vue';
 import { getPlayerBarBadgeTone } from '@/layouts/playerBarActions';
-import Popover from '@/components/ui/Popover.vue';
-import MvIcon from '@/components/ui/MvIcon.vue';
-import PluginIcon from '@/plugins/PluginIcon.vue';
+import BarrageIcon from '@/components/ui/BarrageIcon.vue';
+import PlayerBarActionIcon from '@/layouts/PlayerBarActionIcon.vue';
+import AudioWaveIcon from '@/components/ui/AudioWaveIcon.vue';
+import VolumeIcon from '@/components/player/VolumeIcon.vue';
 import SpeedPopover from '@/components/player/SpeedPopover.vue';
+import PlayModePopover from '@/components/player/PlayModePopover.vue';
 import SleepTimerPopover from '@/components/player/SleepTimerPopover.vue';
 import QualityPopover from '@/components/player/QualityPopover.vue';
 import EffectPopover from '@/components/player/EffectPopover.vue';
@@ -41,7 +45,6 @@ import { playerbarItems } from '@/plugins/playerbar';
 import { useOutputStore } from '@/stores/output';
 import { kugouVerificationState } from '@/utils/kugouVerification';
 import {
-  iconMusic,
   iconPause,
   iconPlay,
   iconSkipBack,
@@ -52,19 +55,13 @@ import {
   iconPlaylistAdd,
   iconTypography,
   iconMessageCircle,
-  iconTriangleAlert,
-  iconRepeat,
-  iconRepeatOff,
-  iconShuffle,
-  iconListRestart,
   iconShare,
   iconShirt,
   iconMoon,
-  iconVolume2,
   iconSpeedometer,
-  iconPulse,
   iconSlidersHorizontal,
   iconCast,
+  iconBrandYoutube,
 } from '@/icons';
 
 const emit = defineEmits<{
@@ -86,7 +83,7 @@ const {
   isFavorite,
   toggleFavorite,
   playModeLabel,
-  cyclePlayMode,
+  playModeIcon,
   toggleDesktopLyric,
   queueCount,
   canAddToPlaylist,
@@ -179,13 +176,6 @@ const isRemoteOutputActive = computed(
   () => outputStore.snapshot && outputStore.snapshot.protocol !== 'local',
 );
 
-const playModeIcon = computed(() => {
-  if (playerStore.playMode === 'sequential') return iconRepeatOff as IconifyIcon;
-  if (playerStore.playMode === 'list') return iconRepeat as IconifyIcon;
-  if (playerStore.playMode === 'random') return iconShuffle as IconifyIcon;
-  return iconListRestart as IconifyIcon;
-});
-
 const playerBarBadgeControls = computed(() => [
   {
     key: 'audio-quality',
@@ -232,7 +222,7 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     title: '定时关闭',
     icon: iconMoon as IconifyIcon,
     component: 'sleep-timer',
-    trigger: 'hover',
+    trigger: 'click',
     defaultPlacement: 'center',
     order: 1,
     visible: true,
@@ -241,13 +231,14 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
   {
     id: 'play-mode',
     title: '播放模式',
+    component: 'play-mode',
     icon: playModeIcon.value,
     tooltip: playModeLabel.value,
     trigger: 'click',
     defaultPlacement: 'center',
     order: 2,
     visible: true,
-    onClick: cyclePlayMode,
+    onClick: () => {},
   },
   {
     id: 'previous',
@@ -285,9 +276,9 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
   {
     id: 'volume',
     title: '音量',
-    icon: iconVolume2 as IconifyIcon,
+    iconComponent: markRaw(VolumeIcon),
     component: 'volume',
-    trigger: 'hover',
+    trigger: 'click',
     defaultPlacement: 'center',
     order: 6,
     visible: true,
@@ -298,11 +289,25 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     title: '倍速',
     icon: iconSpeedometer as IconifyIcon,
     component: 'speed',
-    trigger: 'hover',
+    trigger: 'click',
     defaultPlacement: 'center',
     order: 7,
     visible: true,
     onClick: () => {},
+  },
+  {
+    id: 'favorite',
+    title: '收藏',
+    icon: (isFavorite.value ? iconHeartFilled : iconHeart) as IconifyIcon,
+    tooltip: isFavorite.value ? '取消收藏' : '收藏',
+    defaultPlacement: 'left',
+    order: 8,
+    visible: true,
+    disabled: !currentTrack.value,
+    active: isFavorite.value,
+    onClick: async () => {
+      await toggleFavorite();
+    },
   },
   {
     id: 'add-to-playlist',
@@ -327,7 +332,7 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
   {
     id: 'mv',
     title: '播放 MV',
-    icon: iconMusic as IconifyIcon,
+    icon: iconBrandYoutube,
     defaultPlacement: 'left',
     order: 30,
     visible: hasCurrentTrackMv.value,
@@ -337,7 +342,7 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
   {
     id: 'barrage',
     title: '弹幕',
-    icon: iconMessageCircle as IconifyIcon,
+    iconComponent: markRaw(BarrageIcon),
     component: 'barrage',
     trigger: 'click',
     defaultPlacement: 'left',
@@ -372,9 +377,9 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
   {
     id: 'quality',
     title: '音质',
-    icon: iconPulse as IconifyIcon,
+    iconComponent: markRaw(AudioWaveIcon),
     component: 'quality',
-    trigger: 'hover',
+    trigger: 'click',
     defaultPlacement: 'right',
     order: 42,
     visible: true,
@@ -385,7 +390,7 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     title: '音效',
     icon: iconSlidersHorizontal as IconifyIcon,
     component: 'effect',
-    trigger: 'hover',
+    trigger: 'click',
     defaultPlacement: 'right',
     order: 44,
     visible: true,
@@ -416,7 +421,7 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     title: '投放',
     icon: iconCast as IconifyIcon,
     component: 'cast',
-    trigger: 'hover',
+    trigger: 'click',
     defaultPlacement: 'more',
     order: 55,
     visible: true,
@@ -473,7 +478,7 @@ const updateActionCapacity = () => {
   const fallbackRightWidth = Math.max(0, barWidth - leftWidth - centerWidth - 56);
   const rightWidth = Math.max(measuredRightWidth, fallbackRightWidth);
   actionCapacity.value = {
-    left: countPlayerBarActionSlots(leftWidth, slots.barrage ? 40 : 64, 28),
+    left: countPlayerBarActionSlots(leftWidth, slots.barrage ? 12 : 36, 28),
     center: countPlayerBarActionSlots(centerWidth, 0, 36),
     right: countPlayerBarActionSlots(rightWidth, 112, 36),
   };
@@ -514,12 +519,14 @@ useResizeObserver(
               <span
                 class="bar-climax-tick"
                 :style="{ left: `calc(${(mark.start * 100).toFixed(3)}% - 1px)` }"
-              ></span>
+              >
+              </span>
               <span
                 v-if="mark.end > mark.start"
                 class="bar-climax-tick"
                 :style="{ left: `calc(${(mark.end * 100).toFixed(3)}% - 1px)` }"
-              ></span>
+              >
+              </span>
             </template>
           </div>
           <SliderRange class="echo-slider-range">
@@ -543,38 +550,28 @@ useResizeObserver(
         / {{ formatTime(playerStore.duration) }}
       </div>
     </div>
-
     <!-- 主控制区域 -->
     <div class="bar-main">
       <!-- 1. 左侧：歌曲信息 + 操作按钮 -->
       <div class="bar-left">
         <!-- 歌曲信息 + 操作 -->
         <div class="bar-song-info">
-          <Tooltip content="点击复制歌曲信息">
-            <template #trigger>
-              <div class="bar-song-text bar-song-clickable" @click="handleCopySongInfo">
-                <span class="bar-song-title">{{ currentTrack?.name || '未在播放' }}</span>
-                <span v-if="currentTrack" class="bar-song-sep">-</span>
-                <span v-if="currentTrack" class="bar-song-artist">{{ currentTrack.artist }}</span>
-              </div>
-            </template>
-          </Tooltip>
+          <div
+            v-tooltip="'点击复制歌曲信息'"
+            class="bar-song-text bar-song-clickable"
+            @click="handleCopySongInfo"
+          >
+            <span class="bar-song-title">{{ currentTrack?.name || '未在播放' }}</span>
+            <span v-if="currentTrack" class="bar-song-sep">-</span>
+            <span v-if="currentTrack" class="bar-song-artist">{{ currentTrack.artist }}</span>
+          </div>
           <div
             ref="leftActionsRef"
             class="bar-song-actions player-bar-action-strip bar-song-action-strip"
           >
-            <Button
-              variant="unstyled"
-              size="none"
-              @click="toggleFavorite"
-              class="playback-action bar-action-btn"
-              :class="{ 'is-favorite': isFavorite }"
-              tooltip="收藏"
-            >
-              <Icon :icon="isFavorite ? iconHeartFilled : iconHeart" width="20" height="20" />
-            </Button>
             <template v-for="item in leftPlayerBarActions" :key="item.key">
-              <SleepTimerPopover v-if="item.component === 'sleep-timer'" />
+              <PlayModePopover v-if="item.component === 'play-mode'" />
+              <SleepTimerPopover v-else-if="item.component === 'sleep-timer'" />
               <VolumePopover v-else-if="item.component === 'volume'" variant="bar" />
               <SpeedPopover v-else-if="item.component === 'speed'" />
               <QualityPopover v-else-if="item.component === 'quality'" />
@@ -589,56 +586,38 @@ useResizeObserver(
                 <Button
                   variant="unstyled"
                   size="none"
-                  class="playback-action bar-action-btn"
-                  :class="{ 'is-active': item.active }"
+                  class="playback-action relative bar-action-btn"
+                  :class="{
+                    'is-active': item.active,
+                    'is-favorite': item.key === 'favorite' && item.active,
+                  }"
                   :disabled="item.disabled"
                   :tooltip="item.tooltip || item.title"
+                  :aria-label="item.tooltip || item.title"
                   @click="activatePlayerBarAction(item)"
                 >
-                  <MvIcon v-if="item.key === 'mv'" class="w-5 h-5" />
-                  <PluginIcon v-else :icon="item.icon" :width="20" :height="20" />
+                  <PlayerBarActionIcon :item="item" :width="20" :height="20" />
+                  <Badge
+                    v-if="item.visibleBadge"
+                    :count="item.visibleBadge"
+                    :tone="getPlayerBarBadgeTone(item.key, item.visibleBadge)"
+                    placement="floating"
+                    class="playerbar-action-badge"
+                  />
                 </Button>
-                <Badge
-                  v-if="item.visibleBadge"
-                  :count="item.visibleBadge"
-                  :tone="getPlayerBarBadgeTone(item.key, item.visibleBadge)"
-                  placement="floating"
-                  class="playerbar-action-badge"
-                />
               </div>
             </template>
             <slot name="song-actions" />
-            <Popover
-              v-if="playerStore.playbackNotice"
-              trigger="hover"
-              side="top"
-              align="center"
-              :side-offset="8"
-              :show-arrow="true"
-              content-class="player-error-popover"
-            >
-              <template #trigger>
-                <div class="bar-error-indicator">
-                  <Icon :icon="iconTriangleAlert" width="20" height="20" />
-                </div>
-              </template>
-
-              <div class="player-error-content">
-                <div class="player-error-title">{{ playerStore.playbackNotice.title }}</div>
-                <div class="player-error-reason">{{ playerStore.playbackNotice.reason }}</div>
-                <div class="player-error-detail">{{ playerStore.playbackNotice.detail }}</div>
-              </div>
-            </Popover>
           </div>
         </div>
       </div>
-
       <!-- 2. 中间：播放控制 -->
       <div ref="centerAreaRef" class="bar-center">
         <!-- 播放控制按钮 -->
         <div class="bar-controls player-bar-action-strip">
           <template v-for="item in centerPlayerBarActions" :key="item.key">
-            <SleepTimerPopover v-if="item.component === 'sleep-timer'" />
+            <PlayModePopover v-if="item.component === 'play-mode'" />
+            <SleepTimerPopover v-else-if="item.component === 'sleep-timer'" />
             <VolumePopover v-else-if="item.component === 'volume'" variant="bar" />
             <SpeedPopover v-else-if="item.component === 'speed'" />
             <QualityPopover v-else-if="item.component === 'quality'" />
@@ -654,16 +633,18 @@ useResizeObserver(
                 variant="unstyled"
                 size="none"
                 :class="[
-                  'playback-action',
+                  'playback-action relative',
                   item.id === 'play-toggle' ? 'bar-play-btn' : 'bar-ctrl-btn',
                   {
                     'is-active': item.active,
+                    'is-favorite': item.key === 'favorite' && item.active,
                     'is-busy': isPlaybackLoading && ['previous', 'next'].includes(item.id),
                     'is-loading': isPlaybackLoading && item.id === 'play-toggle',
                   },
                 ]"
                 :disabled="item.disabled && item.id !== 'play-toggle'"
                 :tooltip="item.tooltip || item.title"
+                :aria-label="item.tooltip || item.title"
                 :aria-busy="item.id === 'play-toggle' ? isPlaybackLoading : undefined"
                 @click="activatePlayerBarAction(item)"
               >
@@ -671,34 +652,34 @@ useResizeObserver(
                   v-if="item.id === 'play-toggle' && isPlaybackLoading"
                   class="bar-play-spinner"
                   aria-hidden="true"
-                ></span>
-                <MvIcon v-else-if="item.key === 'mv'" class="w-5 h-5" />
-                <PluginIcon
+                >
+                </span>
+                <PlayerBarActionIcon
                   v-else
-                  :icon="item.icon"
-                  :width="item.id === 'play-toggle' && !playerStore.isPlaying ? 16 : 20"
+                  :item="item"
+                  :width="20"
                   :height="20"
                   :class="
                     item.id === 'play-toggle' && !playerStore.isPlaying ? 'ml-0.5' : undefined
                   "
                 />
+                <Badge
+                  v-if="item.visibleBadge"
+                  :count="item.visibleBadge"
+                  :tone="getPlayerBarBadgeTone(item.key, item.visibleBadge)"
+                  placement="floating"
+                  class="playerbar-action-badge"
+                />
               </Button>
-              <Badge
-                v-if="item.visibleBadge"
-                :count="item.visibleBadge"
-                :tone="getPlayerBarBadgeTone(item.key, item.visibleBadge)"
-                placement="floating"
-                class="playerbar-action-badge"
-              />
             </div>
           </template>
         </div>
       </div>
-
       <!-- 3. 右侧：功能选项 -->
       <div ref="rightActionsRef" class="bar-right player-bar-action-strip">
         <template v-for="item in rightPlayerBarActions" :key="item.key">
-          <SleepTimerPopover v-if="item.component === 'sleep-timer'" />
+          <PlayModePopover v-if="item.component === 'play-mode'" />
+          <SleepTimerPopover v-else-if="item.component === 'sleep-timer'" />
           <VolumePopover v-else-if="item.component === 'volume'" variant="bar" />
           <SpeedPopover v-else-if="item.component === 'speed'" />
           <QualityPopover v-else-if="item.component === 'quality'" />
@@ -713,22 +694,25 @@ useResizeObserver(
             <Button
               variant="unstyled"
               size="none"
-              class="playback-action bar-func-btn"
-              :class="{ 'is-active': item.active }"
+              class="playback-action relative bar-func-btn"
+              :class="{
+                'is-active': item.active,
+                'is-favorite': item.key === 'favorite' && item.active,
+              }"
               :disabled="item.disabled"
               :tooltip="item.tooltip || item.title"
+              :aria-label="item.tooltip || item.title"
               @click="activatePlayerBarAction(item)"
             >
-              <MvIcon v-if="item.key === 'mv'" class="w-5 h-5" />
-              <PluginIcon v-else :icon="item.icon" :width="20" :height="20" />
+              <PlayerBarActionIcon :item="item" :width="20" :height="20" />
+              <Badge
+                v-if="item.visibleBadge"
+                :count="item.visibleBadge"
+                :tone="getPlayerBarBadgeTone(item.key, item.visibleBadge)"
+                placement="floating"
+                class="playerbar-action-badge"
+              />
             </Button>
-            <Badge
-              v-if="item.visibleBadge"
-              :count="item.visibleBadge"
-              :tone="getPlayerBarBadgeTone(item.key, item.visibleBadge)"
-              placement="floating"
-              class="playerbar-action-badge"
-            />
           </div>
         </template>
         <PlayerBarMoreMenu
@@ -892,29 +876,6 @@ useResizeObserver(
   gap: 4px;
 }
 
-:deep(.bar-action-btn) {
-  padding: 2px;
-  transition: all 0.2s ease;
-}
-
-:deep(.bar-action-btn:hover) {
-  transform: scale(1.1);
-}
-
-:deep(.bar-action-btn:active) {
-  transform: scale(0.9);
-}
-
-.bar-error-indicator {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  color: var(--state-danger);
-  opacity: 0.92;
-  cursor: help;
-}
-
 /* 2. 中间 */
 .bar-center {
   display: flex;
@@ -931,50 +892,14 @@ useResizeObserver(
   height: 40px;
 }
 
-.player-bar-action-strip {
-  --player-bar-action-size: 36px;
-}
-
 .bar-song-action-strip {
   --player-bar-action-size: 28px;
-}
-
-.player-bar-action-strip :deep(button) {
-  display: inline-flex;
-  width: var(--player-bar-action-size);
-  height: var(--player-bar-action-size);
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 var(--player-bar-action-size);
-  line-height: 1;
-}
-
-.player-bar-action-strip :deep(svg),
-.player-bar-action-strip :deep(.plugin-icon) {
-  display: block;
-}
-
-.player-bar-action-strip :deep(button > span.relative > svg[style]) {
-  transform: none !important;
 }
 
 .player-bar-action-strip :deep(.bar-play-btn) {
   width: 38px;
   height: 38px;
   flex-basis: 38px;
-}
-
-.bar-ctrl-btn {
-  padding: 8px;
-  transition: all 0.2s ease;
-}
-
-.bar-ctrl-btn:hover {
-  transform: scale(1.1);
-}
-
-.bar-ctrl-btn:active {
-  transform: scale(0.9);
 }
 
 .bar-ctrl-btn.is-busy {
@@ -1039,19 +964,6 @@ useResizeObserver(
   gap: 4px;
   min-width: 0;
   padding-right: 6px;
-}
-
-:deep(.bar-func-btn) {
-  padding: 8px;
-  transition: all 0.2s ease;
-}
-
-:deep(.bar-func-btn:hover) {
-  transform: scale(1.1);
-}
-
-:deep(.bar-func-btn:active) {
-  transform: scale(0.9);
 }
 </style>
 

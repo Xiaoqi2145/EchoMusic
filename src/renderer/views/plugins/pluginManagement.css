@@ -63,7 +63,47 @@
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.plugin-header-main,
+.plugin-header-navigation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.plugin-header-title {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.plugin-header-copy {
+  min-width: 0;
+}
+
+.plugin-header-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plugin-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.plugin-header-navigation {
+  flex-wrap: wrap;
+  margin-top: 1rem;
+}
+
 .plugin-header-icon {
+  flex-shrink: 0;
   width: 32px;
   height: 32px;
   display: flex;
@@ -78,6 +118,8 @@
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  flex-shrink: 0;
+  margin-left: auto;
   padding: 0.375rem 0.75rem;
   border-radius: var(--radius-control);
   background: var(--control-muted-bg);
@@ -95,21 +137,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.plugin-view-tab-count {
-  min-width: 1.375rem;
-  flex-shrink: 0;
-  height: 1.25rem;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 0.375rem;
-  border-radius: 999px;
-  background: color-mix(in srgb, currentColor 12%, transparent);
-  font-size: 0.6875rem;
-  font-weight: 900;
-  line-height: 1;
 }
 
 .plugin-content {
@@ -165,6 +192,28 @@
 
 .dark .marketplace-source-errors {
   color: rgb(251, 191, 36);
+}
+
+.marketplace-source-error-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.marketplace-source-detail-btn {
+  flex-shrink: 0;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.marketplace-source-detail-btn:hover {
+  background: rgba(245, 158, 11, 0.14);
 }
 
 .plugin-empty-state {
@@ -314,8 +363,6 @@
 }
 
 .plugin-card-failure-btn {
-  width: 24px;
-  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -560,8 +607,6 @@
 }
 
 .plugin-card-actions .echo-button-control {
-  height: 32px;
-  padding-inline: 10px;
   font-weight: 600;
 }
 
@@ -661,13 +706,37 @@
 }
 
 .plugin-source-error {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
   color: rgb(180, 83, 9);
   font-size: 0.75rem;
   font-weight: 600;
 }
 
+.plugin-source-error > span {
+  min-width: 0;
+}
+
 .dark .plugin-source-error {
   color: rgb(251, 191, 36);
+}
+
+.plugin-source-detail-btn {
+  flex-shrink: 0;
+  padding: 0.125rem 0.375rem;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.plugin-source-detail-btn:hover {
+  background: rgba(245, 158, 11, 0.14);
 }
 
 .plugin-source-actions {
@@ -677,9 +746,6 @@
 }
 
 .plugin-source-delete-btn {
-  width: 2rem;
-  min-width: 2rem;
-  padding: 0;
   color: var(--icon-main);
 }
 
@@ -775,6 +841,39 @@
   align-items: center;
   gap: 0.75rem;
   width: 100%;
+}
+
+/* 网络错误详情弹窗：原始错误信息区块的标题行与复制按钮 */
+.plugin-error-detail-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0 0 0.5rem;
+}
+
+.plugin-error-detail-heading h4 {
+  margin: 0;
+}
+
+.plugin-error-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.25rem 0.5rem;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.plugin-error-copy-btn:hover {
+  background: var(--control-muted-bg);
+  color: var(--color-text-main);
 }
 
 .dialog-content.plugin-settings-dialog {

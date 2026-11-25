@@ -142,7 +142,7 @@ test('daily VIP after login is deferred until profile data is available', async 
     isLoggedIn: true,
     accountRevision: 0,
     info: { userid: 1, token: 'one' },
-    handleLoginSuccess: () => order.push('login'),
+    login: () => order.push('login'),
     fetchUserInfoOnce: async () => order.push('fetch'),
     autoReceiveVipIfNeeded: async () => order.push('claim'),
   };
@@ -153,6 +153,7 @@ test('daily VIP after login is deferred until profile data is available', async 
       'vue-router': { useRouter: () => ({ currentRoute: vue.ref({ query: {} }) }) },
       '@/stores/setting': { useSettingStore: () => settings },
       '@/stores/user': { useUserStore: () => user },
+      '@/components/ui/tooltip': { vTooltip: {} },
       '@/utils/watchUserSession': { watchUserSession() {} },
       '@/utils/userSession': { captureUserSession: () => () => true },
       '@/api/user': {},

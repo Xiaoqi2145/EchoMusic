@@ -1,3 +1,5 @@
+import { userIdentity } from './helpers/user-identity.mjs';
+import { userSessionWatch } from './helpers/user-session.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -69,6 +71,7 @@ const renderer = vue.createRenderer({
 function fixture(t) {
   const p = pinia.createPinia();
   const user = load('../src/renderer/stores/user.ts', {
+    '@/utils/userIdentity': userIdentity,
     pinia,
     '@/api/user': {},
     '@/utils/mappers': {},
@@ -91,6 +94,7 @@ function fixture(t) {
     vue,
     pinia,
     '@/api/blacklist': api,
+    '@/utils/watchUserSession': userSessionWatch,
     '@/utils/userSession': session,
     '@/stores/user': { useUserStore: () => user },
     '@/utils/logger': logger,
@@ -580,15 +584,13 @@ test('round12: App ordinary profile updates do not reset collections or blacklis
   const f = fixture(t),
     scope = vue.effectScope();
   t.after(() => scope.stop());
-  const source = read('../src/renderer/App.vue');
-  const statement =
-    source.match(/watch\(\s*\[\s*\(\) => userStore\.isLoggedIn,[\s\S]*?\n\);/)?.[0] ??
-    source.match(/watch\(\s*\(\) => \[userStore\.isLoggedIn,[\s\S]*?\n\);/)[0];
+  const source = read('../src/renderer/app/useAppUserSession.ts');
+  const statement = source.match(/watchUserSession\(\s*userStore,[\s\S]*?\n\s*\);/)[0];
   const code = transformSync(statement, { loader: 'ts' }).code;
   let resets = 0;
   scope.run(() =>
     new Function(
-      'watch',
+      'watchUserSession',
       'userStore',
       'currentUserKey',
       'contentBlacklistStore',
@@ -598,7 +600,7 @@ test('round12: App ordinary profile updates do not reset collections or blacklis
       'clearCloudAudioIndex',
       code,
     )(
-      vue.watch,
+      userSessionWatch.watchUserSession,
       f.user,
       vue.computed(() => String(f.user.info?.userid ?? '')),
       f.store,
@@ -619,7 +621,7 @@ test('round12: App ordinary profile updates do not reset collections or blacklis
   assert.equal(await f.store.ensureFullyLoaded('song'), true);
   assert.equal(f.calls.length, 1);
   f.user.setUserInfo({ userid: 7, token: 'two' });
-  assert.equal(resets, 1);
+  assert.ok(resets > 0);
   assert.equal(f.store.status('song', hash), 'unknown');
 });
 

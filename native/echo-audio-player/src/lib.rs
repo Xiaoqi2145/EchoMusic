@@ -5,6 +5,7 @@ mod decoder;
 mod device;
 mod dispatcher;
 mod dsp;
+mod embedded_metadata;
 mod events;
 mod exclusive;
 mod filter;
@@ -25,9 +26,9 @@ mod transition_tests;
 use control::{
     armed_transition_from_prepared, attach_restarted_decoder, handle_output_device_list_change,
     handle_playback_output_device_event, mark_seek_plan_failed, open_decoder_at_position,
-    prepare_dsp_settings_for_mix_rate, prepare_transition_audio, request_output_recovery,
-    restart_output_for_runtime, schedule_idle_output_release_for_runtime, PreparationCancellation,
-    PreparedTransitionInputs, SeekPlan,
+    output_needs_restart, prepare_dsp_settings_for_mix_rate, prepare_transition_audio,
+    request_output_recovery, restart_output_for_runtime, schedule_idle_output_release_for_runtime,
+    PreparationCancellation, PreparedTransitionInputs, SeekPlan,
 };
 pub use control::{
     cancel_fade, configure_spectrum, fade, get_audio_devices, get_audio_graph,
@@ -36,9 +37,9 @@ pub use control::{
     set_audio_effect, set_audio_graph_parameter, set_audio_graph_plan, set_audio_output,
     set_equalizer, set_http_proxies, set_http_proxy, set_network_timeout, set_normalization_gain,
     set_pause_on_device_disconnect, set_speed, set_stall_timeout, set_transition_settings,
-    GetAudioDevicesTask, GetSpectrumSnapshotTask, SetAudioEffectTask, SetAudioGraphParameterTask,
-    SetAudioGraphPlanTask, SetAudioOutputTask, SetEqualizerTask, SetNormalizationGainTask,
-    SetSpeedTask, TransitionSettingsOptions, TransitionSettingsSnapshot,
+    set_user_agent, GetAudioDevicesTask, GetSpectrumSnapshotTask, SetAudioEffectTask,
+    SetAudioGraphParameterTask, SetAudioGraphPlanTask, SetAudioOutputTask, SetEqualizerTask,
+    SetNormalizationGainTask, SetSpeedTask, TransitionSettingsOptions, TransitionSettingsSnapshot,
 };
 pub use control::{seek, SeekTask};
 
@@ -73,8 +74,14 @@ use std::time::{Duration, Instant};
 const GAPLESS_PREDECODE_SECS: f64 = 0.5;
 const TRANSPORT_FADE_OUT_MS: u64 = 24;
 const CONTROL_SIGNAL_WAKE_CAPACITY: usize = 1;
+/// 加载被新的 source 请求取代时的统一取消文案。
+const SOURCE_OPEN_CANCELLED: &str = "source open cancelled";
 
 static RUNTIME: Mutex<Option<PlayerRuntime>> = Mutex::new(None);
+/// 串行化会真实 initialize/destroy 全局 runtime 的测试：并行执行时它们会互相
+/// 拆台（一个测试 destroy 掉另一个刚 initialize 的 runtime），表现为随机失败。
+#[cfg(test)]
+pub(crate) static TEST_RUNTIME_LOCK: Mutex<()> = Mutex::new(());
 /// Mirrors `RUNTIME.is_some()` for lock-free readiness checks on hot control
 /// paths. All authoritative writes happen while holding the RUNTIME guard
 /// (initialize sets true, shutdown sets false before take()), so ready==true
@@ -146,6 +153,7 @@ struct PlayerRuntime {
     current_url: Option<String>,
     current_audio_stream_ordinal: Option<usize>,
     current_seq: u64,
+    embedded_metadata: Option<Arc<embedded_metadata::EmbeddedMetadata>>,
     latest_load_seq: u64,
     dsp_settings: DspSettings,
     spectrum_config: SpectrumConfig,
@@ -206,12 +214,12 @@ impl PlaybackCoreState {
 
 struct PreparedSource {
     session: PlaybackSession,
+    embedded_metadata: Arc<embedded_metadata::EmbeddedMetadata>,
     url: String,
     audio_stream_ordinal: Option<usize>,
     seq: u64,
     duration: f64,
     start_position: f64,
-    autostart: bool,
 }
 
 struct PreparedNextSource {
@@ -302,6 +310,7 @@ impl PlayerRuntime {
             current_url: None,
             current_audio_stream_ordinal: None,
             current_seq: 0,
+            embedded_metadata: None,
             latest_load_seq: 0,
             dsp_settings: DspSettings::default(),
             spectrum_analyzer: spectrum::SpectrumAnalyzer::new(spectrum_config.clone()),
@@ -335,6 +344,7 @@ impl PlayerRuntime {
     }
 
     fn stop_session(&mut self) {
+        self.embedded_metadata = None;
         self.cancel_idle_output_release();
         self.cancel_pending_seek_restart();
         self.cancel_pending_gapless_prepare();
@@ -737,7 +747,6 @@ fn prepare_source(
     audio_stream_ordinal: Option<usize>,
     seq: u64,
     start_position: f64,
-    autostart: bool,
     config: PlayerConfig,
     dsp_settings: DspSettings,
     spatial_file_path: Option<String>,
@@ -753,11 +762,12 @@ fn prepare_source(
         &config.stream_options(),
     )?;
     if interrupt.load(Ordering::Acquire) {
-        return Err("source open cancelled".to_string());
+        return Err(SOURCE_OPEN_CANCELLED.to_string());
     }
     if start_position > 0.0 {
         decoder.seek(start_position)?;
     }
+    let embedded_metadata = decoder.embedded_metadata();
     let duration = decoder.duration_secs();
     let source_sample_rate = decoder.mix_sample_rate();
     let output_sample_rate =
@@ -773,7 +783,7 @@ fn prepare_source(
         requested_mix_sample_rate,
     )?;
     if interrupt.load(Ordering::Acquire) {
-        return Err("source open cancelled".to_string());
+        return Err(SOURCE_OPEN_CANCELLED.to_string());
     }
     let mix_sample_rate = mix_format.sample_rate;
     let process_sample_rate = initial_filter_graph.process_format().sample_rate;
@@ -825,9 +835,9 @@ fn prepare_source(
     shared.set_track_seq(seq);
     shared.set_volume(user_volume());
     shared.set_position_secs(start_position);
-    shared.paused.store(!autostart, Ordering::Release);
-    let interrupt = decoder.interrupt_handle();
-    shared.bind_interrupt(interrupt);
+    shared.paused.store(true, Ordering::Release);
+    let decoder_interrupt = decoder.interrupt_handle();
+    shared.bind_interrupt(decoder_interrupt);
 
     let (control_signal_tx, control_signal_rx) = sync_channel::<()>(CONTROL_SIGNAL_WAKE_CAPACITY);
     let (telemetry_signal_tx, telemetry_signal_rx) = sync_channel::<PlaybackSignal>(32);
@@ -1017,16 +1027,9 @@ fn prepare_source(
         })
         .map_err(|err| format!("failed to spawn signal thread: {err}"))?;
 
-    let output_thread = output::spawn_output_backend(
-        config.audio_device.clone(),
-        config.exclusive_output,
-        shared.clone(),
-        emit_event,
-        None,
-    );
     let mut session = PlaybackSession {
         shared: shared.clone(),
-        output_thread: Some(output_thread),
+        output_thread: None,
         filter_thread: None,
         decode_thread: None,
         decode_commands: None,
@@ -1052,14 +1055,50 @@ fn prepare_source(
         };
     session.decode_thread = Some(decode_thread);
     session.decode_commands = Some(decode_commands);
+
+    // 加载阶段预热输出（AsyncTask 工作线程，不阻塞 UI），但必须走带看门狗和端点
+    // 闸门的确认路径；绝不能在加载阶段留下一条未受看门狗管理的输出线程——那正是
+    // 「load 先开流 + play 看到未启动又开一条」双开超时的根因。
+    // 预热前先做 staleness 检查：快速连点切歌时旧 load 必须尽早退出，不能排在端点
+    // 闸门后面把最新一首的首帧拖成 (N-1)×启动耗时，也不能长期占满 AsyncTask 池。
+    if interrupt.load(Ordering::Acquire) {
+        session.stop_background();
+        return Err(SOURCE_OPEN_CANCELLED.to_string());
+    }
+    match control::spawn_output_thread_confirmed(shared.clone(), &config, Some(interrupt.as_ref()))
+    {
+        Ok(output) => {
+            // 预热成功与返回之间仍可能被新 load 取代：复查一次，命中就立刻收掉，
+            // 不把这条流留给 apply 阶段的 stop_background 再拆。
+            if interrupt.load(Ordering::Acquire) {
+                output.shutdown();
+                session.stop_background();
+                return Err(SOURCE_OPEN_CANCELLED.to_string());
+            }
+            session.output_thread = Some(output);
+        }
+        Err(_) if interrupt.load(Ordering::Acquire) => {
+            // 预热等待期间被新 load 取代：尽快退出，不再让后续 play/apply 处理。
+            session.stop_background();
+            return Err(SOURCE_OPEN_CANCELLED.to_string());
+        }
+        Err(err) => {
+            // 预热失败不阻断加载：会话仍可加载为暂停态，首次 play 会再尝试一次，
+            // 届时的失败会按正常播放错误路径回报给前端。
+            emit_event(PlayerEvent::log(
+                "warn",
+                format!("audio output prewarm failed: {err}"),
+            ));
+        }
+    }
     Ok(PreparedSource {
         session,
+        embedded_metadata,
         url,
         audio_stream_ordinal,
         seq,
         duration,
         start_position: start_position.max(0.0),
-        autostart,
     })
 }
 
@@ -1088,12 +1127,12 @@ fn prepare_initial_filter_graph(
 fn apply_prepared_source(runtime: &mut PlayerRuntime, prepared: PreparedSource) {
     let PreparedSource {
         session,
+        embedded_metadata,
         url,
         audio_stream_ordinal,
         seq,
         duration,
         start_position,
-        autostart,
     } = prepared;
     runtime.cancel_idle_output_release();
     runtime.cancel_pending_gapless_prepare();
@@ -1106,36 +1145,26 @@ fn apply_prepared_source(runtime: &mut PlayerRuntime, prepared: PreparedSource) 
     runtime.current_url = Some(url.clone());
     runtime.current_audio_stream_ordinal = audio_stream_ordinal;
     runtime.current_seq = seq;
+    runtime.embedded_metadata = Some(embedded_metadata);
     runtime.latest_load_seq = runtime.latest_load_seq.max(seq);
     runtime.state.duration = duration;
     runtime.state.time_pos = start_position;
-    runtime.state.playing = autostart;
-    runtime.state.paused = !autostart;
+    // 加载结果一律是暂停态，播放由前端随后的 play() 驱动；输出流已在加载阶段
+    // 预热并确认，play 只负责解除暂停。
+    runtime.state.playing = false;
+    runtime.state.paused = true;
     update_runtime_audio_graph(runtime);
-    set_runtime_core_state(
-        runtime,
-        if autostart {
-            PlaybackCoreState::Playing
-        } else {
-            PlaybackCoreState::Paused
-        },
-        "source-applied",
-    );
+    set_runtime_core_state(runtime, PlaybackCoreState::Paused, "source-applied");
 
-    emit_runtime_events(runtime, {
-        let mut events = vec![
+    emit_runtime_events(
+        runtime,
+        vec![
             PlayerEvent::duration_change(duration),
             PlayerEvent::file_loaded(url, seq),
             PlayerEvent::state_change(runtime.state.clone()),
-        ];
-        if autostart {
-            events.push(PlayerEvent::playback_restart(start_position, "load"));
-        }
-        events
-    });
-    if !autostart {
-        schedule_idle_output_release_for_runtime(runtime);
-    }
+        ],
+    );
+    schedule_idle_output_release_for_runtime(runtime);
 }
 
 fn apply_track_switch(info: TrackSwitchInfo, shared: Arc<SharedAudio>) {
@@ -1152,6 +1181,7 @@ fn apply_track_switch(info: TrackSwitchInfo, shared: Arc<SharedAudio>) {
             runtime.current_url = Some(info.url.clone());
             runtime.current_audio_stream_ordinal = info.audio_stream_ordinal;
             runtime.current_seq = info.seq;
+            runtime.embedded_metadata = info.embedded_metadata;
             runtime.latest_load_seq = runtime.latest_load_seq.max(info.seq);
             runtime.state.duration = info.duration;
             let start_position = if info.start_position_secs.is_finite() {
@@ -1189,7 +1219,6 @@ fn replace_source_async(
     audio_stream_ordinal: Option<usize>,
     seq: u64,
     start_position: f64,
-    autostart: bool,
     config: PlayerConfig,
     dsp_settings: DspSettings,
     spatial_file_path: Option<String>,
@@ -1203,7 +1232,6 @@ fn replace_source_async(
         audio_stream_ordinal,
         seq,
         start_position,
-        autostart,
         config,
         dsp_settings,
         spatial_file_path,
@@ -1213,12 +1241,19 @@ fn replace_source_async(
     let mut prepared = match prepared {
         Ok(prepared) => Some(prepared),
         Err(err) => {
-            echo_native_log::warn(format!(
-                "audio source load failed: seq={seq}, stream={}, error={err}",
-                audio_stream_ordinal
-                    .map(|stream| stream.to_string())
-                    .unwrap_or_else(|| "-".to_string())
-            ));
+            let stream = audio_stream_ordinal
+                .map(|stream| stream.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            if err == SOURCE_OPEN_CANCELLED {
+                // 快速切歌时被取代的 load 属正常控制流，降为 debug，避免 warn 噪音。
+                echo_native_log::debug(format!(
+                    "audio source load cancelled: seq={seq}, stream={stream}"
+                ));
+            } else {
+                echo_native_log::warn(format!(
+                    "audio source load failed: seq={seq}, stream={stream}, error={err}"
+                ));
+            }
             let interrupt_for_command = interrupt.clone();
             let current = call_core_command("finish-source-open-error", move |runtime| {
                 if !runtime.clear_source_open_if_current(open_request_seq, &interrupt_for_command) {
@@ -1227,6 +1262,7 @@ fn replace_source_async(
                 runtime.current_url = Some(failed_url);
                 runtime.current_audio_stream_ordinal = audio_stream_ordinal;
                 runtime.current_seq = seq;
+                runtime.embedded_metadata = None;
                 runtime.latest_load_seq = runtime.latest_load_seq.max(seq);
                 runtime.state.duration = 0.0;
                 runtime.state.time_pos = 0.0;
@@ -1341,6 +1377,7 @@ pub(crate) fn activate_gapless_next_decoder(
     shared.set_normalization_gain_db(next.normalization_gain_db);
     let mut info =
         TrackSwitchInfo::new(next.url, next.audio_stream_ordinal, next.seq, next.duration);
+    info.embedded_metadata = Some(next.decoder.embedded_metadata());
     info.transition = Some(events::TrackTransitionInfo {
         mode: "gapless".to_string(),
         overlap_secs: 0.0,
@@ -1654,8 +1691,9 @@ impl Task for SwitchSourceTask {
             ));
         };
 
+        type SwitchResult = (f64, f64, f64, Arc<embedded_metadata::EmbeddedMetadata>);
         let mut timings = SourceSwitchTimings::default();
-        let operation = (|| -> napi::Result<(f64, f64, f64)> {
+        let operation = (|| -> napi::Result<SwitchResult> {
             prepare_source_switch_worker(
                 &shared,
                 &commands,
@@ -1689,6 +1727,7 @@ impl Task for SwitchSourceTask {
             )
             .map_err(source_error)?;
             timings.open_ms = open_started.elapsed().as_millis();
+            let embedded_metadata = decoder.embedded_metadata();
             let duration = decoder.duration_secs();
 
             let mut seek_position_secs = shared.position_secs();
@@ -1769,10 +1808,10 @@ impl Task for SwitchSourceTask {
                     })
                 })?;
             timings.handoff_ms = handoff_started.elapsed().as_millis();
-            Ok((switch_position, duration, switch_at_secs))
+            Ok((switch_position, duration, switch_at_secs, embedded_metadata))
         })();
 
-        let (switch_position, duration, switch_at_secs) = match operation {
+        let (switch_position, duration, switch_at_secs, embedded_metadata) = match operation {
             Ok(output) => output,
             Err(err) => {
                 // A timed-out hand-off may still be queued on the decoder worker.
@@ -1812,6 +1851,7 @@ impl Task for SwitchSourceTask {
             retire_prepared_next_background(runtime.prepared_next.take(), "source-switch-commit");
             runtime.current_url = Some(url.clone());
             runtime.current_audio_stream_ordinal = audio_stream;
+            runtime.embedded_metadata = Some(embedded_metadata);
             // The output session survives a seamless switch. Its telemetry must
             // advance with the runtime context, or the host drops every tick as stale.
             bind_seamless_source_context(runtime, &session_shared, seq);
@@ -1909,7 +1949,6 @@ impl Task for LoadFileTask {
                 audio_stream,
                 seq,
                 0.0,
-                false,
                 config,
                 dsp_settings,
                 spatial_file_path,
@@ -1928,6 +1967,7 @@ impl Task for LoadFileTask {
                 );
                 match new_decoder {
                     Ok(decoder) => {
+                        let embedded_metadata = decoder.embedded_metadata();
                         let duration = decoder.duration_secs();
                         let source_sample_format = decoder.source_sample_format();
                         let preferred_output_sample_format = plan
@@ -2040,6 +2080,7 @@ impl Task for LoadFileTask {
                             runtime.current_url = Some(url.clone());
                             runtime.current_audio_stream_ordinal = audio_stream;
                             runtime.current_seq = seq;
+                            runtime.embedded_metadata = Some(embedded_metadata);
                             runtime.state.duration = duration;
                             runtime.state.time_pos = 0.0;
                             runtime.state.playing = false;
@@ -2419,12 +2460,13 @@ fn arm_prepared_transition(runtime: &mut PlayerRuntime, prepared: PreparedNextSo
         return false;
     };
     let generation = session.shared.current_decode_generation();
-    let info = TrackSwitchInfo::new(
+    let mut info = TrackSwitchInfo::new(
         prepared.url.clone(),
         prepared.audio_stream_ordinal,
         prepared.seq,
         prepared.duration,
     );
+    info.embedded_metadata = Some(prepared.decoder.embedded_metadata());
     let armed = armed_transition_from_prepared(
         plan,
         prepared.decoder,
@@ -2550,15 +2592,9 @@ impl Task for CommitPreparedNextSourceTask {
                                 if !matches_session {
                                     return Ok(());
                                 }
-                                let output_needs_restart =
-                                    runtime.session.as_ref().is_some_and(|session| {
-                                        session
-                                            .output_thread
-                                            .as_ref()
-                                            .is_none_or(output::AudioOutputHandle::has_exited)
-                                            || !session.shared.output_has_started()
-                                    });
-                                if output_needs_restart {
+                                let needs_output_restart =
+                                    runtime.session.as_ref().is_some_and(output_needs_restart);
+                                if needs_output_restart {
                                     let config = runtime.config.clone();
                                     restart_output_for_runtime(runtime, config, false)?;
                                     runtime.cancel_idle_output_release();
@@ -2638,8 +2674,9 @@ impl Task for CommitPreparedNextSourceTask {
         let transition_fade_frames =
             ((f64::from(sample_rate) * transition_ms / 1_000.0).round() as usize).max(1);
         let (reply_tx, reply_rx) = sync_channel(1);
-        let info =
+        let mut info =
             TrackSwitchInfo::new(next.url, next.audio_stream_ordinal, next.seq, next.duration);
+        info.embedded_metadata = Some(next.decoder.embedded_metadata());
         // A manual skip should not wait for the old decoder/output queues to drain. Fade the
         // currently audible tail first; SwitchTrack then resets those queues and starts the
         // already-open decoder in the same output session.
@@ -2683,14 +2720,9 @@ impl Task for CommitPreparedNextSourceTask {
                         "audio session changed while committing prepared track".to_string(),
                     ));
                 }
-                let output_needs_restart = runtime.session.as_ref().is_some_and(|session| {
-                    session
-                        .output_thread
-                        .as_ref()
-                        .is_none_or(output::AudioOutputHandle::has_exited)
-                        || !session.shared.output_has_started()
-                });
-                if output_needs_restart {
+                let needs_output_restart =
+                    runtime.session.as_ref().is_some_and(output_needs_restart);
+                if needs_output_restart {
                     let config = runtime.config.clone();
                     restart_output_for_runtime(runtime, config, false)?;
                     runtime.cancel_idle_output_release();
@@ -2918,11 +2950,7 @@ fn resume_runtime_playback(runtime: &mut PlayerRuntime, fade_in: bool) -> napi::
             "no audio source loaded".to_string(),
         ));
     };
-    let output_needs_restart = session
-        .output_thread
-        .as_ref()
-        .is_none_or(output::AudioOutputHandle::has_exited)
-        || !session.shared.output_has_started();
+    let output_needs_restart = output_needs_restart(session);
     if output_needs_restart {
         let config = runtime.config.clone();
         restart_output_for_runtime(runtime, config, false)?;
@@ -3009,6 +3037,17 @@ pub fn set_volume(volume: f64) -> napi::Result<()> {
     cancel_runtime_fade();
     USER_VOLUME_BITS.store(normalized.to_bits(), Ordering::Release);
     set_session_volume(volume)
+}
+
+#[napi]
+pub fn get_embedded_metadata(
+    seq: f64,
+    cover_cache_dir: Option<String>,
+) -> AsyncTask<embedded_metadata::GetEmbeddedMetadataTask> {
+    AsyncTask::new(embedded_metadata::GetEmbeddedMetadataTask {
+        seq,
+        cover_cache_dir,
+    })
 }
 
 #[napi]

@@ -1,7 +1,7 @@
 import { markRaw, toRaw } from 'vue';
 import type { PlaylistMeta } from '@/models/playlist';
 import type { Song } from '@/models/song';
-import { isSameSong } from '@/utils/song';
+import { withoutEmbeddedMetadata } from '../../../shared/embeddedMetadata';
 import { DEFAULT_PLAYBACK_QUEUE_ID, PERSONAL_FM_MODE } from './constants';
 import type {
   PersonalFmMode,
@@ -51,6 +51,48 @@ export const getPlaylistIdentityValues = (playlist: PlaylistMeta): string[] =>
     .filter((value) => value !== undefined && value !== null && String(value) !== '')
     .map((value) => String(value));
 
+// 真实全局身份 gid 形如 collection_3_{uid}_{listid}_0。
+// mapper 在原始数据缺 gid 时会用 specialid 合成纯数字串（如 "40"），
+// 那不是全局身份，不能参与 gid 匹配，否则又退回裸 ID 撞号的老问题。
+const REAL_GID_PATTERN = /^collection_/i;
+const isRealGid = (value: string | undefined): value is string =>
+  typeof value === 'string' && REAL_GID_PATTERN.test(value);
+
+const realGids = (playlist: PlaylistMeta): string[] =>
+  [playlist.globalCollectionId, playlist.listCreateGid].filter(isRealGid);
+
+// 原创建者身份键，即 collection_3_{uid}_{listid}_0 去掉固定前后缀后的核心成分；
+// uid + 原创建列表号组合才是全局唯一的，任一成分缺失时返回空、不参与匹配。
+const originalCollectionKey = (playlist: PlaylistMeta): string => {
+  const { listCreateUserid, listCreateListid } = playlist;
+  if (!listCreateUserid || listCreateUserid <= 0) return '';
+  if (listCreateListid === undefined || listCreateListid === null || listCreateListid <= 0) {
+    return '';
+  }
+  return `${listCreateUserid}_${listCreateListid}`;
+};
+
+/**
+ * 判定「用户库歌单条目」与「展示侧歌单」是否为同一个收藏。
+ * 1. 真实 gid（collection_ 前缀）有交集即命中，覆盖用户库 gid 与原创建者 gid 两种视图；
+ * 2. 两侧都带真实原创建者 gid 却无交集时判定为不同歌单，不进入兜底；
+ * 3. 否则用原创建者 userid+listid 组合键兜底：历史收藏条目可能只有收藏者命名空间
+ *    gid 而缺 listCreateGid，详情侧又只有原创建者 gid，两边 gid 天然对不上，
+ *    只有组合键能确认同一歌单。组合键并非裸 ID——它包含创建者账号，全局唯一。
+ * 绝不直接比较 listid/listCreateListid 单值：它们按账号分配，跨歌单必撞号，
+ * 曾导致探索页误报已收藏、取消收藏误删其他歌单。
+ */
+export const matchesFavoriteEntry = (entry: PlaylistMeta, meta: PlaylistMeta): boolean => {
+  const metaGids = realGids(meta);
+  if (realGids(entry).some((gid) => metaGids.includes(gid))) return true;
+  // 原创建者 gid 是可直接对照的身份：两侧都有且不一致，说明不是同一歌单。
+  const entryOriginGid = isRealGid(entry.listCreateGid) ? entry.listCreateGid : '';
+  const metaOriginGid = isRealGid(meta.listCreateGid) ? meta.listCreateGid : '';
+  if (entryOriginGid && metaOriginGid && entryOriginGid !== metaOriginGid) return false;
+  const entryOrigin = originalCollectionKey(entry);
+  return entryOrigin !== '' && entryOrigin === originalCollectionKey(meta);
+};
+
 export const findLikedPlaylist = (playlists: PlaylistMeta[]): PlaylistMeta | undefined => {
   let index = playlists.findIndex(
     (playlist) => normalizePlaylistName(playlist.name) === '我喜欢的音乐',
@@ -88,8 +130,12 @@ export const dedupeSongs = (songs: Song[]): Song[] => {
 export const toRawSong = (song: Song): Song => markRaw(toRaw(song));
 
 export const toRawSongList = (songs: Song[] = []): Song[] => {
-  if ((songs as { __v_skip?: boolean }).__v_skip === true) return songs;
-  return markRaw(songs.map(toRawSong));
+  if (
+    (songs as { __v_skip?: boolean }).__v_skip === true &&
+    !songs.some((song) => song.embeddedMetadata !== undefined)
+  )
+    return songs;
+  return markRaw(songs.map((song) => toRawSong(withoutEmbeddedMetadata(toRaw(song)))));
 };
 
 export const normalizePlaybackQueueRuntime = (queue: PlaybackQueueState): PlaybackQueueState => {
@@ -175,11 +221,44 @@ export const resolveFavoriteSongKeys = (song: Song | null | undefined): string[]
 export const buildPlaylistTrackPayload = (song: Song): string =>
   `${song.name}|${song.hash}|${song.albumId || 0}|${song.mixSongId}`;
 
+/**
+ * 生成与 isSameSong（含可选 id 兜底）匹配语义完全一致的身份键集。
+ * isSameSong 匹配 = 双方 mixSongId 均非 '0' 且相等，或双方 hash 均非空且相等；
+ * 键集交集判断与之等价，用于把批量场景的 O(n×m) 双重扫描降为 O(n+m)。
+ */
+export const addSongToMatchKeySet = (song: Song, keys: Set<string>, includeId: boolean): void => {
+  const mixSongId = String(song.mixSongId ?? '0');
+  if (mixSongId !== '0') keys.add(`mx:${mixSongId}`);
+  const hash = String(song.hash ?? '')
+    .trim()
+    .toLowerCase();
+  if (hash) keys.add(`hash:${hash}`);
+  if (includeId) keys.add(`id:${String(song.id)}`);
+};
+
+export const buildSongMatchKeySet = (songs: Song[], includeId = false): Set<string> => {
+  const keys = new Set<string>();
+  for (const song of songs) addSongToMatchKeySet(song, keys, includeId);
+  return keys;
+};
+
+/** 判断单曲是否命中键集（与 isSameSong 同样的身份规范化）。 */
+export const songMatchesKeySet = (song: Song, keys: Set<string>): boolean => {
+  const mixSongId = String(song.mixSongId ?? '0');
+  if (mixSongId !== '0' && keys.has(`mx:${mixSongId}`)) return true;
+  const hash = String(song.hash ?? '')
+    .trim()
+    .toLowerCase();
+  if (hash && keys.has(`hash:${hash}`)) return true;
+  const id = String(song.id);
+  if (keys.has(`id:${id}`)) return true;
+  return false;
+};
+
 export const removeSongsFromKnownList = (existing: Song[], songs: Song[]): Song[] => {
   if (existing.length === 0 || songs.length === 0) return existing.slice();
-  return existing.filter(
-    (item) => !songs.some((song) => isSameSong(item, song) || String(item.id) === String(song.id)),
-  );
+  const removedKeys = buildSongMatchKeySet(songs, true);
+  return existing.filter((item) => !songMatchesKeySet(item, removedKeys));
 };
 
 export const mergeQueueSongs = (existing: Song[], incoming: Song[]): Song[] => {
@@ -199,6 +278,15 @@ export const appendQueueSong = (queue: PlaybackQueueState, song: Song): boolean 
   const key = resolveSongQueueKey(song);
   const exists = queue.songs.some((item) => resolveSongQueueKey(item) === key);
   if (exists) return false;
-  queue.songs = toRawSongList([...queue.songs, song]);
+  const rawSong = toRawSong(withoutEmbeddedMetadata(toRaw(song)));
+  const existing = queue.songs as Song[] & { __v_skip?: boolean };
+  // 旧队列数组已 markRaw 且歌曲不含 embeddedMetadata 时走增量 concat，
+  // 避免触发 toRawSongList 对整条队列逐首重建对象（FM 逐首追加时的 O(n) 分配）；
+  // 否则退回全量规整路径保持行为一致。
+  if (existing.__v_skip === true && !existing.some((item) => item.embeddedMetadata !== undefined)) {
+    queue.songs = markRaw(existing.concat(rawSong));
+  } else {
+    queue.songs = toRawSongList([...queue.songs, rawSong]);
+  }
   return true;
 };

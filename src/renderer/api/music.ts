@@ -220,21 +220,23 @@ export async function getCloudSongUrl(
 
 /**
  * 搜索歌词
- * @param hash 歌曲 hash
- * @param options.duration 歌曲时长（毫秒），来自歌曲自身 duration（秒）转毫秒
- * @param options.albumAudioId 歌曲的 album_audio_id，辅助提升匹配准确度
- * @param options.man 是否返回多个歌词：'no' 获取默认歌词，'yes' 获取歌词候选列表
+ * @param query 使用歌曲 hash 自动匹配，或只用 keywords 手动搜索
+ * @param query.duration 歌曲时长（毫秒），来自歌曲自身 duration（秒）转毫秒
+ * @param query.albumAudioId 歌曲的 album_audio_id，辅助提升匹配准确度
+ * @param query.man 是否返回多个歌词：'no' 获取默认歌词，'yes' 获取歌词候选列表
  */
 export function searchLyric(
-  hash: string,
-  options?: { duration?: number; albumAudioId?: string | number; man?: 'yes' | 'no' },
+  query: (
+    | { hash: string; keywords?: never; albumAudioId?: string | number }
+    | { keywords: string; hash?: never; albumAudioId?: never }
+  ) & { duration?: number; man?: 'yes' | 'no' },
 ) {
   return request.get('/search/lyric', {
     params: {
-      hash,
-      man: options?.man ?? 'no',
-      ...(options?.duration ? { duration: options.duration } : {}),
-      ...(options?.albumAudioId ? { album_audio_id: options.albumAudioId } : {}),
+      ...(query.keywords !== undefined ? { keywords: query.keywords } : { hash: query.hash }),
+      man: query.man ?? 'no',
+      ...(query.duration ? { duration: query.duration } : {}),
+      ...(query.albumAudioId ? { album_audio_id: query.albumAudioId } : {}),
     },
   });
 }
@@ -306,6 +308,17 @@ export function getHomeDiscover(params: HomeDiscoverParams = {}) {
     },
     headers: { 'X-Skip-Auth': '1' },
   });
+}
+
+/**
+ * 概念版「免费听」推荐流。
+ *
+ * 不要传 page/pagesize：IPC 层（main/server.ts）会把请求参数统一 String() 化，
+ * 而 server module 直接把它们塞进 JSON body，上游对字符串型数值会回 20010 参数错误。
+ * 该接口目前返回固定的 30 首且不接受翻页，交给 module 用数字默认值即可。
+ */
+export function getFreeListenSongs() {
+  return request.get('/ai/recommend/song');
 }
 
 /**

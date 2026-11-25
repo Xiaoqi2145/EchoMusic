@@ -1,9 +1,69 @@
-<script setup lang="ts">
-import Tooltip from '@/components/ui/Tooltip.vue';
-
-defineOptions({ name: 'settings-page' });
-import { computed, ref, onMounted, onUnmounted, nextTick, watch } from 'vue';
+<script lang="ts">
+import { vTooltip } from '@/components/ui/tooltip';
+import { defineAsyncComponent, defineComponent, h } from 'vue';
 import type { Component } from 'vue';
+
+// 弹窗壳、导航和默认分类同步可用；其余分类只在选中时加载，避免首次打开等待全部依赖。
+// 异步组件定义留在模块作用域，关闭再打开时复用已加载的分类。
+const SettingsSectionLoading = defineComponent({
+  setup: () => () =>
+    h(
+      'div',
+      {
+        class: 'flex min-h-40 items-center justify-center text-sm text-text-secondary',
+        role: 'status',
+      },
+      '正在加载设置…',
+    ),
+});
+const loadSection = (loader: () => Promise<{ default: Component }>) =>
+  defineAsyncComponent({ loader, loadingComponent: SettingsSectionLoading, delay: 0 });
+const WindowSettingsSection = loadSection(
+  () => import('./settings/components/WindowSettingsSection.vue'),
+);
+const FontSettingsSection = loadSection(
+  () => import('./settings/components/FontSettingsSection.vue'),
+);
+const PlaybackSettingsSection = loadSection(
+  () => import('./settings/components/PlaybackSettingsSection.vue'),
+);
+const SpatialAudioSettingsSection = loadSection(
+  () => import('./settings/components/SpatialAudioSettingsSection.vue'),
+);
+const PlayerSettingsSection = loadSection(
+  () => import('./settings/components/PlayerSettingsSection.vue'),
+);
+const NetworkSettingsSection = loadSection(
+  () => import('./settings/components/NetworkSettingsSection.vue'),
+);
+const LyricSettingsSection = loadSection(
+  () => import('./settings/components/LyricSettingsSection.vue'),
+);
+const ShortcutSettingsSection = loadSection(
+  () => import('./settings/components/ShortcutSettingsSection.vue'),
+);
+const AudioDeviceSettingsSection = loadSection(
+  () => import('./settings/components/AudioDeviceSettingsSection.vue'),
+);
+const CastSettingsSection = loadSection(
+  () => import('./settings/components/CastSettingsSection.vue'),
+);
+const ExperimentalSettingsSection = loadSection(
+  () => import('./settings/components/ExperimentalSettingsSection.vue'),
+);
+const PluginSettingsSection = loadSection(
+  () => import('./settings/components/PluginSettingsSection.vue'),
+);
+const DataSettingsSection = loadSection(
+  () => import('./settings/components/DataSettingsSection.vue'),
+);
+const AboutSettingsSection = loadSection(
+  () => import('./settings/components/AboutSettingsSection.vue'),
+);
+</script>
+
+<script setup lang="ts">
+import { computed, ref, onMounted, onUnmounted, nextTick, watch } from 'vue';
 import { useSettingStore } from '@/stores/setting';
 import { useUpdateStore } from '@/stores/update';
 import { useDesktopLyricStore } from '@/desktopLyric/store';
@@ -12,24 +72,10 @@ import Button from '@/components/ui/Button.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import DisclaimerDialog from '@/components/app/DisclaimerDialog.vue';
 import { iconSearch, iconX } from '@/icons';
-import { marked } from 'marked';
-import { sanitizeHtml } from '@/utils/sanitize';
 import InterfaceSettingsSection from './settings/components/InterfaceSettingsSection.vue';
-import WindowSettingsSection from './settings/components/WindowSettingsSection.vue';
-import FontSettingsSection from './settings/components/FontSettingsSection.vue';
-import PlaybackSettingsSection from './settings/components/PlaybackSettingsSection.vue';
-import SpatialAudioSettingsSection from './settings/components/SpatialAudioSettingsSection.vue';
-import PlayerSettingsSection from './settings/components/PlayerSettingsSection.vue';
-import NetworkSettingsSection from './settings/components/NetworkSettingsSection.vue';
-import LyricSettingsSection from './settings/components/LyricSettingsSection.vue';
-import ShortcutSettingsSection from './settings/components/ShortcutSettingsSection.vue';
-import AudioDeviceSettingsSection from './settings/components/AudioDeviceSettingsSection.vue';
-import CastSettingsSection from './settings/components/CastSettingsSection.vue';
-import ExperimentalSettingsSection from './settings/components/ExperimentalSettingsSection.vue';
-import PluginSettingsSection from './settings/components/PluginSettingsSection.vue';
-import DataSettingsSection from './settings/components/DataSettingsSection.vue';
-import AboutSettingsSection from './settings/components/AboutSettingsSection.vue';
 import { sectionTitles, shortcutItems } from './settings/constants';
+
+defineOptions({ name: 'settings-page' });
 
 const settingStore = useSettingStore();
 const updateStore = useUpdateStore();
@@ -56,7 +102,12 @@ let settingsSearchCollapseTimer: number | null = null;
 
 const normalizeSearchText = (value: string) => value.toLocaleLowerCase().replace(/\s+/g, '');
 const normalizeSettingsSectionId = (section: string) =>
-  section === 'pageLyric' || section === 'desktopLyric' ? 'lyric' : section;
+  section === 'pageLyric' ||
+  section === 'desktopLyric' ||
+  section === 'miniLyric' ||
+  section === 'taskbarLyric'
+    ? 'lyric'
+    : section;
 
 // 当前激活的锚点
 const activeSection = ref(normalizeSettingsSectionId(props.initialSection));
@@ -101,6 +152,10 @@ const handleShowChangelog = async () => {
     if (!raw) {
       changelogHtml.value = '<p>暂无更新日志</p>';
     } else {
+      const [{ marked }, { sanitizeHtml }] = await Promise.all([
+        import('marked'),
+        import('@/utils/sanitize'),
+      ]);
       changelogHtml.value = sanitizeHtml(marked.parse(raw, { async: false }) as string);
     }
   } catch {
@@ -125,18 +180,34 @@ interface SettingsRenderSection {
 const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
   {
     id: 'interface',
-    label: '界面显示',
+    label: sectionTitles.interface.label,
     order: 100,
     component: InterfaceSettingsSection,
-    searchKeywords: ['深浅色模式', '跟随系统', '浅色', '深色', '搜索框默认推荐词', '动态专辑封面'],
+    searchKeywords: [
+      '深浅色模式',
+      '跟随系统',
+      '浅色',
+      '深色',
+      '界面缩放',
+      '放大界面',
+      '缩小界面',
+      '搜索框默认推荐词',
+      '专辑动态封面',
+      '动态专辑封面',
+      ...(currentPlatform === 'win32' || currentPlatform === 'linux' ? ['全屏按钮', '标题栏'] : []),
+    ],
   },
   {
     id: 'window',
-    label: '窗口与启动',
+    label: sectionTitles.window.label,
     order: 175,
     component: WindowSettingsSection,
     searchKeywords: [
+      '窗口行为',
+      '系统集成',
+      '启动行为',
       '记住窗口大小',
+      '窗口位置',
       '关闭行为',
       '最小化到托盘',
       '彻底退出程序',
@@ -145,8 +216,8 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       ...(currentPlatform === 'darwin'
         ? ['后台运行时在 Dock 栏中隐藏', '后台运行时在菜单栏中隐藏', '隐藏图标']
         : []),
-      ...(currentPlatform === 'win32' || currentPlatform === 'linux' ? ['全屏按钮'] : []),
-      ...(currentPlatform === 'win32' ? ['任务栏封面预览', '任务栏播放进度条'] : []),
+      ...(currentPlatform === 'win32' ? ['任务栏封面预览'] : []),
+      ...(currentPlatform === 'win32' ? ['任务栏播放进度条'] : []),
     ],
   },
   {
@@ -176,9 +247,12 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       'SQ 无损品质',
       'Hi-Res 品质',
       '蝰蛇母带',
-      '开启蝰蛇母带',
       '母带音质',
       'viper_tape',
+      '蝰蛇超清',
+      'viper_clear',
+      '蝰蛇全景声',
+      'viper_atmos',
       'flac',
       '无损',
       '歌曲过渡',
@@ -227,7 +301,7 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
   },
   {
     id: 'player',
-    label: '播放器设置',
+    label: sectionTitles.player.label,
     order: 350,
     component: PlayerSettingsSection,
     searchKeywords: [
@@ -261,6 +335,12 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       '代理认证',
       '不代理地址',
       'bypass',
+      'User-Agent',
+      'UA',
+      '浏览器标识',
+      '全局 UA',
+      '酷狗 UA',
+      '播放器 UA',
       'GitHub 加速站',
       'GitHub 加速地址',
       '在线插件源',
@@ -328,6 +408,13 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       'XWayland',
       'Mini 歌词',
       'Mini歌词',
+      '跟随封面',
+      '封面取色',
+      '歌词字号',
+      '翻译与音译字号',
+      '歌词行间距',
+      '文字字重',
+      ...(currentPlatform === 'win32' ? ['任务栏歌词', '歌词位置', '最大宽度', '逐字高亮'] : []),
     ],
   },
   {
@@ -648,26 +735,21 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
               class="settings-search-shell"
               :class="{ 'is-expanded': isSettingsSearchExpanded || isSettingsSearchCollapsing }"
             >
-              <Tooltip
+              <button
+                v-tooltip="'搜索设置'"
                 v-if="!isSettingsSearchExpanded && !isSettingsSearchCollapsing"
-                content="搜索设置"
+                type="button"
+                class="action-icon settings-search-icon-button echo-button-sized echo-button-icon"
+                aria-label="搜索设置"
+                @click="expandSettingsSearch"
               >
-                <template #trigger>
-                  <button
-                    type="button"
-                    class="action-icon settings-search-icon-button"
-                    aria-label="搜索设置"
-                    @click="expandSettingsSearch"
-                  >
-                    <Icon
-                      :icon="iconSearch"
-                      width="17"
-                      height="17"
-                      class="settings-search-trigger-icon"
-                    />
-                  </button>
-                </template>
-              </Tooltip>
+                <Icon
+                  :icon="iconSearch"
+                  width="17"
+                  height="17"
+                  class="settings-search-trigger-icon"
+                />
+              </button>
               <div
                 v-if="isSettingsSearchExpanded || isSettingsSearchCollapsing"
                 class="settings-search"
@@ -699,7 +781,7 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
             <button
               v-if="props.embedded"
               type="button"
-              class="action-icon settings-modal-close"
+              class="action-icon settings-modal-close echo-button-sized echo-button-icon"
               aria-label="关闭设置"
               @click="closeSettings"
             >
@@ -748,7 +830,7 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
               <span>没有找到匹配的设置</span>
               <button
                 type="button"
-                class="settings-action settings-empty-clear"
+                class="settings-action settings-empty-clear echo-button-sized echo-button-standard"
                 @click="clearSettingsSearch"
               >
                 清空搜索
@@ -779,14 +861,14 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
           <Button
             class="settings-button"
             variant="outline"
-            size="sm"
+            size="default"
             @click="showConfirmClear = false"
             >取消</Button
           >
           <Button
             class="settings-button"
             variant="danger"
-            size="sm"
+            size="default"
             @click="
               settingStore.clearAppData();
               showConfirmClear = false;
@@ -807,7 +889,7 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
           <div class="changelog-content" v-html="changelogHtml"></div>
         </Scrollbar>
         <template #footer>
-          <Button variant="secondary" size="sm" @click="showChangelog = false">关闭</Button>
+          <Button variant="secondary" size="default" @click="showChangelog = false">关闭</Button>
         </template>
       </Dialog>
 
@@ -842,16 +924,16 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
   align-items: center;
   gap: 10px;
   min-width: 0;
-  height: 30px;
+  height: var(--button-height);
 }
 
 .settings-heading h1 {
-  line-height: 30px;
+  line-height: var(--button-height);
 }
 
 .settings-heading-hint {
   font-size: 11px;
-  line-height: 30px;
+  line-height: var(--button-height);
   color: var(--color-text-secondary);
 }
 
@@ -859,7 +941,7 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 30px;
+  height: var(--button-height);
   line-height: 0;
 }
 
@@ -868,8 +950,6 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 30px;
-  height: 30px;
   border-radius: var(--radius-control);
   color: var(--icon-main);
   transition:
@@ -975,8 +1055,8 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  width: 30px;
-  height: 30px;
+  width: var(--button-height);
+  height: var(--button-height);
   transition: width 0.2s ease-out;
 }
 
@@ -988,8 +1068,6 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
   border-radius: var(--radius-control);
   color: var(--color-text-main);
   cursor: pointer;
@@ -1015,7 +1093,7 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
   display: flex;
   align-items: center;
   width: 200px;
-  height: 30px;
+  height: var(--button-height);
   border: 1px solid transparent;
   border-radius: 999px;
   background: var(--control-muted-bg);
@@ -1030,7 +1108,7 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
 
 @keyframes settings-search-expand {
   from {
-    width: 30px;
+    width: var(--button-height);
     opacity: 0.6;
   }
   to {
@@ -1045,7 +1123,7 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
     opacity: 1;
   }
   to {
-    width: 30px;
+    width: var(--button-height);
     opacity: 0;
   }
 }
@@ -1152,7 +1230,7 @@ watch(activeSection, () => scrollbarRef.value?.setScrollTop(0), { flush: 'post' 
 }
 
 .settings-empty-clear {
-  @apply min-h-8 rounded-control px-3 text-[12px] font-semibold;
+  @apply rounded-control text-[12px] font-semibold;
 }
 
 .settings-section {

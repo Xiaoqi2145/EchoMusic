@@ -45,7 +45,8 @@ function fixture(t, slots = {}) {
     hooks = {},
     timers = [],
     instances = [],
-    writes = [];
+    writes = [],
+    documentListeners = [];
   const zones = Object.fromEntries(
     ['center', 'left', 'right', 'more'].map((zone) => [zone, list(zone)]),
   );
@@ -123,12 +124,29 @@ function fixture(t, slots = {}) {
         },
       },
       sortablejs: Sortable,
+      '@vueuse/core': {
+        useElementBounding: (target) => {
+          const bounds = Object.fromEntries(
+            ['left', 'top', 'width', 'height'].map((field) => [field, vue.ref(0)]),
+          );
+          return {
+            ...bounds,
+            update() {
+              const rect = target.value?.getBoundingClientRect();
+              for (const field of Object.keys(bounds)) bounds[field].value = rect?.[field] ?? 0;
+            },
+          };
+        },
+      },
       './playerBarActions': actions,
       '@/stores/setting': { useSettingStore: () => settings },
     },
     {
       Element: class {},
-      document: { addEventListener() {}, removeEventListener() {} },
+      document: {
+        addEventListener: (type) => documentListeners.push(type),
+        removeEventListener() {},
+      },
       window: { setTimeout: (fn) => timers.push(fn) },
     },
   ).default;
@@ -154,6 +172,8 @@ function fixture(t, slots = {}) {
     writes,
     settings,
     timers,
+    documentListeners,
+    mount: () => hooks.mount?.(),
     begin(key) {
       const chip = chips.get(key),
         from = chip.parentNode;
@@ -247,24 +267,58 @@ test('custom floating panels own dismissal while their verification UI is open',
     {},
   );
   assert.equal(f.view.floatingAction.value.component, 'barrage');
-  f.view.handleDocumentMousedown({ target: {} });
-  assert.equal(f.view.floatingAction.value.component, 'barrage');
   f.view.closeFloatingPanels();
   assert.equal(f.view.floatingAction.value, null);
 });
 
-test('builtin floating panels keep their existing outside-dismiss behavior', (t) => {
-  const f = fixture(t, { 'floating-action': () => null });
-  f.view.activate(
-    {
-      component: 'speed',
-      onClick() {
-        assert.fail('must open the panel');
+for (const component of ['speed', 'play-mode']) {
+  test(`builtin ${component} panel delegates dismissal to its own popover`, (t) => {
+    const f = fixture(t);
+    f.mount();
+    assert.deepEqual(f.documentListeners, []);
+    f.view.activate(
+      {
+        component,
+        onClick() {
+          assert.fail('must open the panel');
+        },
       },
-    },
-    {},
+      {},
+    );
+    assert.equal(f.view.floatingAction.value.component, component);
+    f.view.closeFloatingPanels();
+    assert.equal(f.view.floatingAction.value, null);
+  });
+}
+
+test('an open overflow panel follows its actual more icon after measurement and layout changes', async (t) => {
+  const f = fixture(t);
+  let rect = { left: 900, top: 600, width: 36, height: 36 };
+  const anchor = vue.markRaw({ getBoundingClientRect: () => rect });
+  f.view.moreTriggerRef.value = anchor;
+  f.view.activate(
+    { component: 'speed' },
+    { currentTarget: { getBoundingClientRect: () => ({ left: 300, top: 200 }) } },
   );
+  assert.equal(f.view.floatingAnchorRef.value, anchor);
+  assert.deepEqual(f.view.floatingActionStyle.value, {
+    left: '900px',
+    top: '600px',
+    width: '36px',
+    height: '36px',
+  });
+  f.view.floatingAnchorBounds.left.value = 700;
+  assert.equal(f.view.floatingActionStyle.value.left, '700px');
+  rect = { left: 500, top: 400, width: 40, height: 40 };
+  f.settings.playerBarLayout = { placements: { volume: 'left' }, order: [], badges: {} };
+  await vue.nextTick();
+  assert.deepEqual(f.view.floatingActionStyle.value, {
+    left: '500px',
+    top: '400px',
+    width: '40px',
+    height: '40px',
+  });
   assert.equal(f.view.floatingAction.value.component, 'speed');
-  f.view.handleDocumentMousedown({ target: {} });
-  assert.equal(f.view.floatingAction.value, null);
+  f.view.closeFloatingPanels();
+  assert.equal(f.view.floatingAnchorRef.value, null);
 });

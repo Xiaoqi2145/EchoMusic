@@ -1,3 +1,9 @@
+import type {
+  PluginResourcesNativeApi,
+  PluginResourceResult,
+  PluginFileGrantGroup,
+  PluginGrantManagementAction,
+} from '../shared/pluginFiles';
 import type { ApiServerStatus } from '../shared/apiServer';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
 import type {
@@ -9,6 +15,7 @@ import type {
 import type { PlayMode } from '../shared/playback';
 import type { PlayerRuntimeSession, PlayerSessionRestore } from '../shared/playerSession';
 import type { TrackTransitionPlaybackInfo } from '../shared/trackTransition';
+import type { TaskbarLyricSettings, TaskbarLyricState } from '../shared/taskbar';
 import type { SleepTimerAction, SleepTimerActionResult } from '../shared/sleepTimer';
 import type {
   PluginGlobalShortcutRegistrationPayload,
@@ -42,6 +49,8 @@ import type {
   DownloadCommunityAudioEffectResult,
   DspProviderRecord,
   ImportImpulseResponseResult,
+  ResolveCommunityEffectDurationRequest,
+  ResolveCommunityEffectDurationResult,
   SpatialAudioEffectEntry,
 } from '../shared/audio';
 import type {
@@ -157,8 +166,11 @@ import type {
 } from '../shared/plugins';
 import type {
   StorageAppendQueueItemsPayload,
+  StorageHistoryAddListenTimePayload,
+  StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
   StoragePlaybackSnapshot,
@@ -245,6 +257,7 @@ type PlayerCoreStateChangePayload = {
 export interface IElectronAPI {
   platform: string;
   isWayland?: boolean;
+  notifyPageMounted: () => void;
   ipcRenderer: {
     send: (channel: string, ...args: unknown[]) => void;
     invoke: (channel: string, ...args: unknown[]) => Promise<any>;
@@ -290,6 +303,9 @@ export interface IElectronAPI {
     downloadCommunityAudioEffect: (
       payload: DownloadCommunityAudioEffectRequest,
     ) => Promise<DownloadCommunityAudioEffectResult>;
+    resolveCommunityEffectDuration: (
+      payload: ResolveCommunityEffectDurationRequest,
+    ) => Promise<ResolveCommunityEffectDurationResult>;
     deleteAudioEffect: (filePath: string) => Promise<boolean>;
     reconcileAudioEffects: (files: SpatialAudioEffectEntry[]) => Promise<SpatialAudioEffectEntry[]>;
   };
@@ -344,7 +360,13 @@ export interface IElectronAPI {
     clearUploadFiles: () => Promise<{ ok: true }>;
   };
   tray: {
-    syncPlayback: (payload: { isPlaying?: boolean; playMode?: PlayMode; volume?: number }) => void;
+    syncPlayback: (payload: {
+      isPlaying?: boolean;
+      playMode?: PlayMode;
+      volume?: number;
+      trackTitle?: string;
+      trackArtist?: string;
+    }) => void;
     onSetPlayMode: (func: (playMode: PlayMode) => void) => () => void;
   };
   power: {
@@ -401,6 +423,14 @@ export interface IElectronAPI {
     command: (command: NowPlayingCommand) => void;
     invokeCommand: (command: NowPlayingCommand) => Promise<boolean>;
     onCommand: (func: (command: NowPlayingCommand) => void) => () => void;
+  };
+  taskbarLyric: {
+    getState: () => Promise<TaskbarLyricState>;
+    setEnabled: (enabled: boolean) => Promise<TaskbarLyricState>;
+    setSettings: (settings: Partial<TaskbarLyricSettings>) => Promise<TaskbarLyricState>;
+    setContentWidth: (width: number) => void;
+    showMain: () => void;
+    onStateChange: (callback: (state: TaskbarLyricState) => void) => () => void;
   };
   miniPlayer: {
     getSnapshot: () => Promise<MiniPlayerSnapshot>;
@@ -511,6 +541,12 @@ export interface IElectronAPI {
       setRuntimeWindowIcon: (iconPath: string) => Promise<PluginRestoreIconResult>;
       restoreDefaultWindowIcon: () => Promise<PluginRestoreIconResult>;
     };
+    resources: PluginResourcesNativeApi;
+    manageGrants: (
+      pluginId?: string,
+      grantId?: string,
+      action?: PluginGrantManagementAction,
+    ) => Promise<PluginResourceResult<PluginFileGrantGroup[]>>;
     onRuntimeReloadRequested: (func: () => void) => () => void;
     setEnabled: (pluginId: string, enabled: boolean) => Promise<PluginSetEnabledResult>;
     setSafeMode: (enabled: boolean) => Promise<PluginSetSafeModeResult>;
@@ -518,7 +554,10 @@ export interface IElectronAPI {
       paths: string[],
       options?: PluginLocalInstallOptions,
     ) => Promise<PluginLocalInstallResult>;
-    uninstall: (pluginId: string) => Promise<PluginUninstallResult>;
+    uninstall: (
+      pluginId: string,
+      options?: { removeData?: boolean },
+    ) => Promise<PluginUninstallResult>;
     markStartup: (pluginIds: string[]) => Promise<PluginReportFailureResult>;
     clearStartup: () => Promise<PluginReportFailureResult>;
     setActiveSession: (pluginIds: string[]) => Promise<PluginReportFailureResult>;
@@ -742,6 +781,10 @@ export interface IElectronAPI {
     recordHistoryPlay: (
       payload: StorageHistoryRecordPlayPayload,
     ) => Promise<StorageHistoryEntry | null>;
+    addHistoryListenTime: (
+      payload: StorageHistoryAddListenTimePayload,
+    ) => Promise<StorageHistoryAddListenTimeResult>;
+    getHistoryListenTotal: () => Promise<StorageHistoryListenTotalResult>;
     removeHistoryEntries: (
       payload: StorageHistoryRemoveEntriesPayload,
     ) => Promise<StorageResetResult>;
@@ -899,6 +942,9 @@ export interface IElectronAPI {
     onEvent: (func: (event: { type: string; payload?: unknown }) => void) => () => void;
   };
   player: {
+    getEmbeddedMetadata: (
+      request: import('../shared/embeddedMetadata').EmbeddedMetadataRequest,
+    ) => Promise<import('../shared/embeddedMetadata').EmbeddedTrackMetadata | null>;
     beginSourceChange: () => Promise<number>;
     load: (url: string, requestId?: number) => Promise<{ seq: number; duration: number } | null>;
     loadMkvTrack: (

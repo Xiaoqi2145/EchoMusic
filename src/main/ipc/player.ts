@@ -1,8 +1,9 @@
 import { ipcRegistry } from './registry';
-import { app, dialog } from 'electron';
+import { showOpenDialogSafely } from './dialogHost';
+import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
-import type { PlayerController, PlayerTransitionSettingsOptions } from '../player/controller';
+import type { PlayerController, PlayerTransitionMode } from '../player/controller';
 import type { AudioEffectPlaybackOptions, DspProviderInspection } from '../../shared/audio';
 import type {
   PlayerAudioGraphParameterPatch,
@@ -15,10 +16,30 @@ import { DspProviderRegistry } from '../player/dspProviderRegistry';
 import log from '../logger';
 import { createPlayerSessionCache } from '../player/session';
 import type { PlayerRuntimeSession } from '../../shared/playerSession';
+import type { EmbeddedMetadataRequest } from '../../shared/embeddedMetadata';
+import { registerEmbeddedCoverProtocol } from '../player/embeddedMetadata';
 
 export type PlayerRef = { current: PlayerController | null };
 
+/** 允许透传给原生层的过渡模式白名单，与 PlayerTransitionMode 保持一致。 */
+const TRANSITION_MODES: readonly string[] = [
+  'none',
+  'gapless',
+  'fade',
+  'automix-basic',
+  'automix-pro',
+];
+
 export function registerPlayerIpc(ref: PlayerRef): void {
+  registerEmbeddedCoverProtocol();
+  ipcRegistry.registerHandler(
+    'player:get-embedded-metadata',
+    async (_event, request: EmbeddedMetadataRequest) => {
+      if (getOutputHost()?.ownsTransport) return null;
+      if (!Number.isSafeInteger(request?.seq) || request.seq <= 0) return null;
+      return ref.current?.getEmbeddedMetadata(request.seq, request.includeCover === true) ?? null;
+    },
+  );
   const sessions = createPlayerSessionCache();
   let sessionRevision = 0;
   const getSessionOwner = () => {
@@ -114,7 +135,7 @@ export function registerPlayerIpc(ref: PlayerRef): void {
   ipcRegistry.registerHandler(
     'player:select-dsp-provider',
     async (_event, mode: 'headphone' | 'speaker' = 'speaker') => {
-      const result = await dialog.showOpenDialog({
+      const result = await showOpenDialogSafely({
         properties: ['openFile'],
         filters: [{ name: 'EchoMusic 音效引擎', extensions: ['dll', 'dylib', 'so'] }],
       });
@@ -357,12 +378,20 @@ export function registerPlayerIpc(ref: PlayerRef): void {
 
   ipcRegistry.registerHandler(
     'player:set-transition-settings',
-    (_e, options: { mode?: string; fadeSecs?: number; matchTempo?: boolean } | undefined) =>
-      ref.current?.setTransitionSettings({
-        mode: options?.mode as PlayerTransitionSettingsOptions['mode'],
-        fadeSecs: options?.fadeSecs,
-        matchTempo: options?.matchTempo,
-      }) ?? null,
+    (_e, options: { mode?: string; fadeSecs?: number; matchTempo?: boolean } | undefined) => {
+      // mode 来自渲染进程，必须收敛到已知枚举后再透传 native，
+      // 避免任意字符串进入原生过渡逻辑。fadeSecs 由 controller 侧夹取。
+      const mode = TRANSITION_MODES.includes(options?.mode as PlayerTransitionMode)
+        ? (options?.mode as PlayerTransitionMode)
+        : undefined;
+      return (
+        ref.current?.setTransitionSettings({
+          mode,
+          fadeSecs: options?.fadeSecs,
+          matchTempo: options?.matchTempo,
+        }) ?? null
+      );
+    },
   );
 
   ipcRegistry.registerHandler(

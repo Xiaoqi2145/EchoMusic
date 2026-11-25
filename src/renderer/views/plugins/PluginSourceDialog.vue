@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import Tooltip from '@/components/ui/Tooltip.vue';
-
 import { computed } from 'vue';
 import { Icon } from '@iconify/vue';
 import Button from '@/components/ui/Button.vue';
@@ -26,6 +25,7 @@ const emit = defineEmits<{
   (e: 'add'): void;
   (e: 'patch', source: PluginMarketplaceSource, patch: { name?: string; enabled?: boolean }): void;
   (e: 'remove', source: PluginMarketplaceSource): void;
+  (e: 'errorDetail', source: PluginMarketplaceSource): void;
 }>();
 
 const canAdd = computed(() => Boolean(props.sourceUrl.trim()) && !props.adding);
@@ -46,18 +46,16 @@ const canAdd = computed(() => Boolean(props.sourceUrl.trim()) && !props.adding);
         <Input
           :model-value="sourceUrl"
           placeholder="https://github.com/owner/repo"
-          input-class="!h-9 !rounded-lg !pl-3 !pr-8 !text-sm"
           @update:model-value="emit('update:sourceUrl', $event)"
         />
         <Input
           :model-value="sourceName"
           placeholder="显示名称，可选"
-          input-class="!h-9 !rounded-lg !pl-3 !pr-8 !text-sm"
           @update:model-value="emit('update:sourceName', $event)"
         />
         <Button
           variant="primary"
-          size="xs"
+          size="default"
           :loading="adding"
           :disabled="!canAdd"
           @click="emit('add')"
@@ -76,11 +74,9 @@ const canAdd = computed(() => Boolean(props.sourceUrl.trim()) && !props.adding);
               <strong>{{ source.name }}</strong>
               <span v-if="source.official">官方</span>
             </div>
-            <Tooltip :content="source.url" overflow-only>
-              <template #trigger>
-                <p>{{ source.url }}</p>
-              </template>
-            </Tooltip>
+            <Tooltip :content="source.url"
+              ><p>{{ source.url }}</p></Tooltip
+            >
             <small>
               {{ source.pluginCount }} 个插件
               <template v-if="source.lastFetchedAt">
@@ -88,7 +84,15 @@ const canAdd = computed(() => Boolean(props.sourceUrl.trim()) && !props.adding);
               </template>
             </small>
             <div v-if="source.lastError" class="plugin-source-error">
-              {{ source.lastError }}
+              <span>{{ source.lastError }}</span>
+              <button
+                v-if="source.lastErrorDetail"
+                type="button"
+                class="plugin-source-detail-btn"
+                @click="emit('errorDetail', source)"
+              >
+                详情
+              </button>
             </div>
           </div>
 
@@ -100,7 +104,7 @@ const canAdd = computed(() => Boolean(props.sourceUrl.trim()) && !props.adding);
             />
             <Button
               variant="ghost"
-              size="xs"
+              size="icon"
               class="action-icon plugin-source-delete-btn"
               :tooltip="source.official ? '官方插件源可停用，但不能删除' : '删除插件源'"
               :disabled="source.official || busySourceIds.has(source.id)"

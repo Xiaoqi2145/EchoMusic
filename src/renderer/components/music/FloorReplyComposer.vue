@@ -6,7 +6,7 @@ import type { Comment } from '@/models/comment';
 import Button from '@/components/ui/Button.vue';
 import { useUserStore } from '@/stores/user';
 import { useToastStore } from '@/stores/toast';
-import { captureUserSession } from '@/utils/userSession';
+import { captureUserSession, userSessionSources } from '@/utils/userSession';
 import { iconX } from '@/icons';
 const props = withDefaults(
   defineProps<{
@@ -37,13 +37,7 @@ const targetKey = computed(() =>
 let generation = 0;
 let disposed = false;
 watch(
-  [
-    targetKey,
-    () => user.isLoggedIn,
-    () => user.accountRevision,
-    () => user.info?.userid ?? user.info?.userId,
-    () => user.info?.token,
-  ],
+  [targetKey, ...userSessionSources(user)],
   () => {
     generation++;
     draft.value = '';
@@ -97,7 +91,7 @@ async function submit() {
       >
       <Button
         variant="ghost"
-        size="none"
+        size="icon"
         class="action-icon floor-close"
         :disabled="busy"
         aria-label="取消回复"
@@ -124,7 +118,7 @@ async function submit() {
       >
       <Button
         type="submit"
-        size="xs"
+        size="default"
         :disabled="count > COMMENT_MAX_LENGTH || !send || !draft.trim() || busy || !user.isLoggedIn"
         >{{ busy ? '发送中…' : '发送回复' }}</Button
       >
@@ -155,7 +149,6 @@ strong {
   font-weight: 600;
 }
 .floor-close {
-  padding: 4px;
   border-radius: var(--radius-control);
 }
 blockquote {

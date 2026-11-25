@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { watchUserSession } from '@/utils/watchUserSession';
+
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { captureUserSession } from '@/utils/userSession';
 import { Icon } from '@iconify/vue';
@@ -41,6 +43,22 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), { open: false });
 const emit = defineEmits<{ (e: 'update:open', value: boolean): void }>();
 const open = useVModel(props, 'open', emit, { defaultValue: false });
+// 关闭请求先经过业务确认，不能先发出 false 再回弹 true；后者会重建主弹窗，
+// 使它与确认弹窗的视觉层级、FocusScope 和 DismissableLayer 顺序错位。
+const dialogOpen = computed({
+  get: () => open.value,
+  set: (value: boolean) => {
+    if (!value && step.value === 'uploading' && cloudUploadStore.status === 'running') {
+      if (!settingStore.cloudUploadBackgroundConfirmDismissed) {
+        showBackgroundConfirm.value = true;
+        return;
+      }
+      enterBackgroundMode();
+      step.value = 'pick';
+    }
+    open.value = value;
+  },
+});
 
 const userStore = useUserStore();
 const toastStore = useToastStore();
@@ -144,27 +162,19 @@ const resetForNewUpload = () => {
 };
 
 const closeDialog = () => {
-  open.value = false;
+  dialogOpen.value = false;
 };
 
 watch(
   open,
   (v) => {
     if (!v) {
-      // 上传进行中：拦截关闭，弹出后台运行确认（除非已 dismiss）
+      // 父级关闭（如离开页面）不回弹弹窗，仍保留正在运行的后台任务。
       if (step.value === 'uploading' && cloudUploadStore.status === 'running') {
-        if (settingStore.cloudUploadBackgroundConfirmDismissed) {
-          // 跳过确认弹窗时同样转入后台：与确认后行为一致，任务面板可查看/中止
-          enterBackgroundMode();
-          step.value = 'pick';
-          invalidateUi();
-          return;
-        }
-        showBackgroundConfirm.value = true;
-        // 同步回弹，Vue 批量更新后不会渲染关闭态
-        open.value = true;
-        return;
+        enterBackgroundMode();
+        step.value = 'pick';
       }
+      showBackgroundConfirm.value = false;
       // 非上传中关闭：后台任务运行期间不清 allow-list，避免打断正在进行的读取
       if (cloudUploadStore.status !== 'running') {
         clearPickedUploadFiles();
@@ -242,7 +252,7 @@ const confirmBackgroundUpload = () => {
     settingStore.cloudUploadBackgroundConfirmDismissed = true;
   }
   enterBackgroundMode();
-  // 先把 step 切走，避免 watch(open) 再次拦截关闭
+  // 已确认后台运行，直接关闭上传弹窗。
   step.value = 'pick';
   open.value = false;
 };
@@ -250,6 +260,10 @@ const confirmBackgroundUpload = () => {
 const cancelBackgroundUpload = () => {
   showBackgroundConfirm.value = false;
 };
+
+watch([isUploading, () => cloudUploadStore.status], ([uploading, status]) => {
+  if (!uploading || status !== 'running') showBackgroundConfirm.value = false;
+});
 
 const handleBackgroundRun = () => {
   if (cloudUploadStore.status !== 'running') return;
@@ -726,13 +740,8 @@ watch(
   },
   { flush: 'sync' },
 );
-watch(
-  [
-    () => userStore.isLoggedIn,
-    () => userStore.accountRevision,
-    () => userStore.info?.userid ?? userStore.info?.userId,
-    () => userStore.info?.token,
-  ],
+watchUserSession(
+  userStore,
   () => {
     cloudUploadStore.requestAbort({ feedback: false });
     cloudUploadStore.dismiss();
@@ -786,7 +795,7 @@ const statusLabel = (item: CloudUploadItem) => {
 
 <template>
   <Dialog
-    v-model:open="open"
+    v-model:open="dialogOpen"
     title="上传到云盘"
     content-class="cloud-upload-dialog"
     flush-body
@@ -882,7 +891,7 @@ const statusLabel = (item: CloudUploadItem) => {
         </div>
         <Button
           variant="primary"
-          size="sm"
+          size="default"
           class="self-end"
           :disabled="manualSearching || !manualSearchTitle.trim()"
           @click="handleManualSearch"
@@ -992,19 +1001,21 @@ const statusLabel = (item: CloudUploadItem) => {
 
     <template #footer>
       <template v-if="step === 'pick'">
-        <Button variant="secondary" size="sm" :disabled="picking" @click="closeDialog">取消</Button>
+        <Button variant="secondary" size="default" :disabled="picking" @click="closeDialog"
+          >取消</Button
+        >
       </template>
       <template v-else-if="step === 'manual-search'">
         <Button
           variant="secondary"
-          size="sm"
+          size="default"
           @click="
             step = 'pick';
             manualFile = null;
           "
           >返回</Button
         >
-        <Button variant="secondary" size="sm" @click="closeDialog">取消</Button>
+        <Button variant="secondary" size="default" @click="closeDialog">取消</Button>
       </template>
       <template v-else>
         <div class="cloud-upload-footer-content">
@@ -1019,18 +1030,18 @@ const statusLabel = (item: CloudUploadItem) => {
               {{ doneCount + failedCount }} / {{ items.length }}
             </span>
           </div>
-          <Button v-if="isUploading" variant="secondary" size="sm" @click="handleCancel">
+          <Button v-if="isUploading" variant="secondary" size="default" @click="handleCancel">
             取消上传
           </Button>
           <Button
             v-if="isUploading && cloudUploadStore.status === 'running'"
             variant="primary"
-            size="sm"
+            size="default"
             @click="handleBackgroundRun"
           >
             后台运行
           </Button>
-          <Button v-else variant="primary" size="sm" @click="closeDialog">完成</Button>
+          <Button v-else variant="primary" size="default" @click="closeDialog">完成</Button>
         </div>
       </template>
     </template>
@@ -1063,10 +1074,10 @@ const statusLabel = (item: CloudUploadItem) => {
       </label>
     </div>
     <template #footer>
-      <Button variant="secondary" size="sm" type="button" @click="cancelBackgroundUpload">
+      <Button variant="secondary" size="default" type="button" @click="cancelBackgroundUpload">
         留在本页
       </Button>
-      <Button variant="primary" size="sm" @click="confirmBackgroundUpload">我知道了</Button>
+      <Button variant="primary" size="default" @click="confirmBackgroundUpload">我知道了</Button>
     </template>
   </Dialog>
 </template>

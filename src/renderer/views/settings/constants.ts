@@ -10,9 +10,11 @@ import {
   iconEye,
   iconMusicShare,
   iconPictureInPicture,
+  iconDeviceDesktop,
+  iconLayoutBottombar,
   iconPlayerPlay,
   iconPlugin,
-  iconPulse,
+  iconCpu,
   iconSettings,
   iconShield,
   iconSlidersHorizontal,
@@ -20,15 +22,17 @@ import {
 } from '@/icons';
 
 export const sectionTitles = {
-  interface: { label: '界面显示', icon: iconEye },
-  window: { label: '窗口与启动', icon: iconSettings },
+  interface: { label: '界面与外观', icon: iconEye },
+  window: { label: '窗口与系统', icon: iconSettings },
   font: { label: '字体设置', icon: iconTypography },
   playback: { label: '播放体验', icon: iconPlayerPlay },
-  spatialAudio: { label: '音效管理', icon: iconPulse },
-  player: { label: '播放器设置', icon: iconSlidersHorizontal },
+  spatialAudio: { label: '音效管理', icon: iconSlidersHorizontal },
+  player: { label: '播放引擎', icon: iconCpu },
   lyric: { label: '歌词设置', icon: iconMusicShare },
   pageLyric: { label: '播放页', icon: iconPlayerPlay },
-  desktopLyric: { label: '桌面歌词', icon: iconPictureInPicture },
+  desktopLyric: { label: '桌面歌词', icon: iconDeviceDesktop },
+  miniLyric: { label: 'Mini 歌词', icon: iconPictureInPicture },
+  taskbarLyric: { label: '任务栏歌词', icon: iconLayoutBottombar },
   shortcuts: { label: '快捷键', icon: iconKeyboard },
   audioDevice: { label: '音频设备', icon: iconDeviceSpeaker },
   cast: { label: '投放', icon: iconCast },
@@ -55,7 +59,12 @@ export const shortcutItems: ShortcutItem[] = [
     desc: '在列表循环、单曲循环、随机播放之间切换',
   },
   { command: 'toggleMiniPlayer', title: 'Mini 模式切换', desc: '在主窗口和 Mini 模式之间切换' },
-  { command: 'toggleWindow', title: '显示 / 隐藏窗口', desc: '切换主窗口的显示和隐藏状态' },
+  {
+    command: 'toggleWindow',
+    title: '显示 / 隐藏窗口',
+    desc: '切换主窗口的显示和隐藏状态',
+    globalOnly: true,
+  },
   { command: 'toggleSidebar', title: '侧边栏开关', desc: '展开或收起侧边栏' },
   { command: 'toggleMainLyric', title: '播放页歌词开关', desc: '打开或关闭播放页歌词' },
   { command: 'toggleDesktopLyric', title: '桌面歌词开关', desc: '打开或关闭桌面歌词窗口' },
@@ -86,6 +95,8 @@ export const audioQualityOptions: { label: string; value: AudioQualityValue }[] 
   { label: 'SQ 无损品质', value: 'flac' },
   { label: 'Hi-Res 品质', value: 'high' },
   { label: '蝰蛇母带', value: 'viper_tape' },
+  { label: '蝰蛇超清', value: 'viper_clear' },
+  { label: '蝰蛇全景声', value: 'viper_atmos' },
 ];
 
 export const closeBehaviorOptions: { label: string; value: CloseBehavior }[] = [

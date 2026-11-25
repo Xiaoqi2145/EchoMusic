@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import {
   claimDayVip,
   getUserDetail,
+  getUserInfo,
   getUserFollow,
   getUserGradeInfo,
   getUserVipDetail,
@@ -16,6 +17,11 @@ import { useListenReportStore } from '@/stores/listenReport';
 import type { User, UserExtendsInfo } from '@/models/user';
 import { mapUser } from '@/utils/mappers';
 import logger from '@/utils/logger';
+import {
+  getAccountDisplay,
+  hasAccountDisplayData,
+  type AccountDisplay,
+} from '@/utils/userIdentity';
 
 export type UserInfo = User;
 
@@ -27,6 +33,15 @@ export const formatChinaDate = (value: number): string => {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return '';
   return new Date(date.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+};
+
+export type SavedAccount = Pick<
+  User,
+  'userid' | 'token' | 't1' | 'nickname' | 'pic' | 'expires'
+> & {
+  lastUsedAt: number;
+  listeningSeconds?: number;
+  display?: AccountDisplay;
 };
 
 // 听歌等级字段白名单：合并进用户档案 detail 时仅取这些字段，
@@ -144,14 +159,112 @@ export const useUserStore = defineStore('user', {
     followedArtistIds: new Set<string>(),
     hasFetchedFollowedArtists: false,
     accountRevision: 0,
+    userInfoRevision: 0,
+    savedAccounts: [] as SavedAccount[],
   }),
   actions: {
-    setUserInfo(info: UserInfo) {
+    rememberAccount(info: UserInfo | null, used = false) {
+      if (!info || !Number.isSafeInteger(info.userid) || info.userid <= 0 || !info.token) return;
+      const existing = this.savedAccounts.find((account) => account.userid === info.userid);
+      const account: SavedAccount = {
+        userid: info.userid,
+        token: info.token,
+        t1: info.t1,
+        nickname: info.nickname,
+        pic: info.pic,
+        expires: info.expires,
+        lastUsedAt: used ? Date.now() : (existing?.lastUsedAt ?? Date.now()),
+        ...(hasAccountDisplayData(info)
+          ? { display: getAccountDisplay(info) }
+          : existing?.display
+            ? { display: existing.display }
+            : {}),
+        ...(existing?.listeningSeconds !== undefined
+          ? { listeningSeconds: existing.listeningSeconds }
+          : {}),
+      };
+      this.savedAccounts = [
+        account,
+        ...this.savedAccounts.filter((saved) => saved.userid !== account.userid),
+      ];
+    },
+    updateSavedAccountListeningSeconds(userid: number, value: unknown) {
+      if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return;
+      const seconds = Number(value);
+      if (!Number.isFinite(seconds) || seconds < 0) return;
+      this.savedAccounts = this.savedAccounts.map((account) =>
+        account.userid === userid ? { ...account, listeningSeconds: seconds } : account,
+      );
+    },
+    /** 登录与切换共用入口；仅恢复凭证，账号资料由正常初始化重新获取。 */
+    login(data: Record<string, unknown>) {
+      const mapped = mapUser(data);
+      if (
+        !mapped.userid ||
+        !Number.isSafeInteger(mapped.userid) ||
+        mapped.userid <= 0 ||
+        !mapped.token
+      ) {
+        throw new Error('登录信息不完整，请重新登录');
+      }
+      if (this.isLoggedIn) this.rememberAccount(this.info);
+      this.handleLoginSuccess(data, true);
+      this.rememberAccount(this.info, true);
+      useListenReportStore().reset();
+      void this.fetchUserInfoOnce();
+    },
+    switchAccount(userid: number) {
+      if (this.isLoggedIn && this.info?.userid === userid) return;
+      const account = this.savedAccounts.find((saved) => saved.userid === userid);
+      if (!account) throw new Error('账号已移除，请重新登录');
+      this.login({ ...account });
+    },
+    /**
+     * 导入账号凭证：已登录时只追加/覆盖账号列表，未登录时直接恢复登录。
+     * existed 用于 UI 在覆盖前询问；未传 overwrite 时不会修改任何状态。
+     */
+    importAccount(
+      payload: Record<string, unknown>,
+      options: { overwrite?: boolean } = {},
+    ): { existed: boolean; applied: boolean } {
+      const mapped = mapUser(payload);
+      if (
+        !mapped.userid ||
+        !Number.isSafeInteger(mapped.userid) ||
+        mapped.userid <= 0 ||
+        !mapped.token
+      ) {
+        throw new Error('导入信息不完整，需包含有效的 userid 与 token');
+      }
+      const existed = this.savedAccounts.some((account) => account.userid === mapped.userid);
+      if (existed && !options.overwrite) return { existed, applied: false };
+
+      if (!this.isLoggedIn) {
+        this.login({ ...mapped });
+        return { existed, applied: true };
+      }
+
+      const imported = buildPatchedUserInfo(null, mapped);
+      this.rememberAccount(imported);
+      if (this.info?.userid === mapped.userid) {
+        // 覆盖当前账号时同步活动会话凭证，随后刷新一次资料。
+        this.setUserInfo(buildPatchedUserInfo(this.info, mapped));
+        void this.fetchUserInfoOnce();
+      }
+      return { existed, applied: true };
+    },
+    forgetAccount(userid: number) {
+      if (this.isLoggedIn && this.info?.userid === userid) {
+        throw new Error('当前登录账号不能移除，请先切换账号');
+      }
+      this.savedAccounts = this.savedAccounts.filter((account) => account.userid !== userid);
+    },
+    setUserInfo(info: UserInfo, newSession = false) {
       const previousUserKey = String(this.info?.userid ?? this.info?.userId ?? '');
       const nextInfo = normalizeUserInfo(info);
       const nextUserKey = String(nextInfo.userid ?? nextInfo.userId ?? '');
       this.$patch((state) => {
-        if (previousUserKey !== nextUserKey || state.info?.token !== nextInfo.token) {
+        if (newSession || previousUserKey !== nextUserKey || state.info?.token !== nextInfo.token) {
           state.accountRevision += 1;
           state.hasFetchedUserInfo = false;
           state.isFetchingUserInfo = false;
@@ -171,12 +284,17 @@ export const useUserStore = defineStore('user', {
           state.hasFetchedFollowedArtists = false;
         }
       });
+      // 资料刷新只更新已保存的账号，不在启动恢复时迁移当前账号。
+      if (this.savedAccounts.some((account) => account.userid === nextInfo.userid)) {
+        this.rememberAccount(nextInfo);
+      }
     },
-    handleLoginSuccess(data: Record<string, unknown>) {
+    handleLoginSuccess(data: Record<string, unknown>, newSession = false) {
       this.hasFetchedUserInfo = false;
 
       const mapped = mapUser(data);
-      const current = mapped.userid && mapped.userid !== this.info?.userid ? null : this.info;
+      const current =
+        newSession || (mapped.userid && mapped.userid !== this.info?.userid) ? null : this.info;
       const detailPayload = isRecord(data.detail)
         ? data.detail
         : isRecord(data.extendsInfo) &&
@@ -211,19 +329,24 @@ export const useUserStore = defineStore('user', {
           : {}),
       });
 
-      this.setUserInfo(nextInfo);
+      this.setUserInfo(nextInfo, newSession);
     },
     async fetchUserInfo() {
       if (!this.isLoggedIn) return;
       const revision = this.accountRevision;
       try {
-        const [detailRes, vipRes] = await Promise.allSettled([getUserDetail(), getUserVipDetail()]);
+        const [detailRes, vipRes, infoRes] = await Promise.allSettled([
+          getUserDetail(),
+          getUserVipDetail(),
+          getUserInfo(),
+        ]);
         if (!this.isLoggedIn || revision !== this.accountRevision) return false;
         const detailPayload = asApiPayload(
           detailRes.status === 'fulfilled' ? detailRes.value : null,
         );
         const vipPayload = asApiPayload(vipRes.status === 'fulfilled' ? vipRes.value : null);
-        for (const result of [detailRes, vipRes]) {
+        const infoPayload = asApiPayload(infoRes.status === 'fulfilled' ? infoRes.value : null);
+        for (const result of [detailRes, vipRes, infoRes]) {
           if (result.status === 'rejected')
             logger.warn('UserStore', 'User info request failed:', result.reason);
         }
@@ -256,6 +379,28 @@ export const useUserStore = defineStore('user', {
           );
         }
 
+        if (infoPayload?.status === 1 && this.info) {
+          const source = isRecord(infoPayload.data) ? infoPayload.data : {};
+          // 此接口也包含联系方式；仅保留身份展示需要的字段。
+          const identity = Object.fromEntries(
+            ['student_status', 'student_school', 'student_expire_time', 'tags'].map((key) => [
+              key,
+              source[key] ?? (key === 'student_status' ? 0 : ''),
+            ]),
+          );
+          const mergedExtends = mergeExtendsInfo(this.info.extendsInfo, { identity });
+          this.setUserInfo(
+            buildPatchedUserInfo(this.info, {
+              extends: mergedExtends,
+              extendsInfo: mergedExtends,
+            }),
+          );
+        }
+
+        // 同一账号刷新成功也通知依赖账号权益的缓存；登录会话编号保持独立。
+        if (detailPayload?.status === 1 || vipPayload?.status === 1 || infoPayload?.status === 1) {
+          this.userInfoRevision += 1;
+        }
         return detailPayload?.status === 1;
       } catch (e) {
         logger.error('UserStore', 'Fetch user info error:', e);
@@ -458,12 +603,23 @@ export const useUserStore = defineStore('user', {
           }),
         );
         logger.info('UserStore', 'Grade info fetched');
+        this.updateSavedAccountListeningSeconds(this.info.userid, gradeData.d_sec);
       } catch (e) {
         logger.warn('UserStore', 'Fetch grade info error:', e);
       }
     },
 
-    logout() {
+    /** 主动退出；keepAccount 为 true 时保留当前账号凭证，便于之后直接切换恢复。 */
+    logout(options: { keepAccount?: boolean } = {}) {
+      const current = this.info;
+      if (options.keepAccount && current) {
+        // 仅保留 rememberAccount 白名单内的凭证字段；默认退出仍不留可直接恢复的凭证。
+        this.rememberAccount(current);
+      } else {
+        this.savedAccounts = this.savedAccounts.filter(
+          (account) => account.userid !== current?.userid,
+        );
+      }
       this.accountRevision += 1;
       this.info = null;
       this.isLoggedIn = false;
@@ -529,6 +685,7 @@ export const useUserStore = defineStore('user', {
       'followedArtistIds',
       'hasFetchedFollowedArtists',
       'accountRevision',
+      'userInfoRevision',
     ],
   },
 });

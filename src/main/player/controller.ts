@@ -13,6 +13,8 @@ import type { AudioEffectPlaybackOptions } from '../../shared/audio';
 import { normalizeConvolutionMix } from '../../shared/audioEffectSupport';
 import { registerNativeLogHandler } from '../native/logging';
 import type { PlayerErrorCode, PlayerErrorPayload } from '../../shared/playerError';
+import type { EmbeddedTrackMetadata } from '../../shared/embeddedMetadata';
+import { getEmbeddedCoverCache } from './embeddedMetadata';
 import type {
   PlayerAudioGraphParameterPatch,
   PlayerAudioGraphPlanPatch,
@@ -308,6 +310,7 @@ interface PlayerAddon {
     networkTimeoutSecs?: number;
     playbackStallTimeoutSecs?: number;
     httpProxy?: string;
+    userAgent?: string;
   }): void;
   destroy(): void;
   registerLogHandler?: (
@@ -318,6 +321,15 @@ interface PlayerAddon {
   ) => void;
   registerEventHandler(callback: (err: Error | null, event: PlayerAddonEvent) => void): void;
   loadFile(url: string, seq?: number): Promise<void>;
+  getEmbeddedMetadata(
+    seq: number,
+    coverCacheDir?: string,
+  ): Promise<
+    | (Omit<EmbeddedTrackMetadata, 'coverUrl'> & {
+        coverFile?: string;
+      })
+    | null
+  >;
   beginSourceChange(): void;
   loadMkvTrack(url: string, trackId: number, seq?: number): Promise<void>;
   switchSource(url: string, trackId: number | null, seq?: number): Promise<[number, number]>;
@@ -371,6 +383,8 @@ interface PlayerAddon {
   setNetworkTimeout(seconds: number): void;
   setHttpProxy(proxy: string): void;
   setHttpProxies(proxies: string[]): void;
+  /** 旧 .node 产物无此方法，可选调用 */
+  setUserAgent?(userAgent: string): void;
   configureSpectrum(options?: unknown): { available: boolean; running: boolean; reason?: string };
   getSpectrumStatus(): { available: boolean; running: boolean; reason?: string };
   getSpectrumSnapshot(): Promise<unknown>;
@@ -459,8 +473,14 @@ export class PlayerController extends EventEmitter {
     audioTrackId: 0,
   };
 
+  private resolvedAddonPath: string | null = null;
+
   get available(): boolean {
-    return this.resolveAddonPath() !== null;
+    // 只缓存解析成功的结果；失败不缓存，运行期安装/解压出 addon 后仍能重新探测。
+    if (this.resolvedAddonPath === null) {
+      this.resolvedAddonPath = this.resolveAddonPath();
+    }
+    return this.resolvedAddonPath !== null;
   }
 
   get currentState(): PlayerState {
@@ -477,6 +497,42 @@ export class PlayerController extends EventEmitter {
     if (!nativeState) return this.currentState;
     this.applyNativePlaybackState(nativeState);
     return this.currentState;
+  }
+
+  async getEmbeddedMetadata(
+    seq: number,
+    includeCover: boolean,
+  ): Promise<EmbeddedTrackMetadata | null> {
+    const addon = this.addon;
+    const requestId = this.sourceRequestSeq;
+    const isCurrent = () =>
+      addon === this.addon &&
+      requestId === this.sourceRequestSeq &&
+      seq === this.activeTrackSeq &&
+      this.pendingLoadSeq === null;
+    if (!addon || !isCurrent()) return null;
+    try {
+      const coverCache = includeCover ? getEmbeddedCoverCache() : undefined;
+      const metadata = await addon.getEmbeddedMetadata(seq, coverCache?.directory);
+      if (!metadata) return null;
+      let coverUrl: string | undefined;
+      if (coverCache && metadata.coverFile) {
+        // Artwork/cache failure must not discard otherwise usable text tags.
+        // Also enforce the disk budget for files completed after a track switch.
+        coverUrl = await coverCache.adopt(metadata.coverFile).catch(() => undefined);
+      }
+      if (!isCurrent()) return null;
+      return {
+        title: metadata.title,
+        artist: metadata.artist,
+        album: metadata.album,
+        lyric: metadata.lyric,
+        coverUrl,
+      };
+    } catch (error) {
+      log.debug('[PlayerController] Embedded metadata unavailable:', error);
+      return null;
+    }
   }
 
   start(): boolean {
@@ -505,6 +561,7 @@ export class PlayerController extends EventEmitter {
       // Applied per URL before the native source is opened so system/PAC bypass
       // rules are resolved consistently with Chromium.
       httpProxy: '',
+      userAgent: networkSettings.playerUserAgent,
     });
     log.info('[PlayerController]', 'native audio cache configured', {
       ...audioConfig,
@@ -838,6 +895,7 @@ export class PlayerController extends EventEmitter {
       : 'https://gateway.kugou.com/';
     addon.setHttpProxies(await resolveNativeProxyUrls(targetUrl));
     addon.setNetworkTimeout(settings.playerNetworkTimeoutSecs);
+    addon.setUserAgent?.(settings.playerUserAgent);
   }
 
   private async applyProxyForUrl(url: string): Promise<void> {

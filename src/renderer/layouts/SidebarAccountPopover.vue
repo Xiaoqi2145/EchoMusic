@@ -1,15 +1,21 @@
 <script setup lang="ts">
+import { userSessionSources } from '@/utils/userSession';
+
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Icon } from '@iconify/vue';
 import { iconChevronDown, iconChevronRight } from '@/icons';
 import Avatar from '@/components/ui/Avatar.vue';
+import UserAvatar from '@/components/profile/UserAvatar.vue';
+import { getAccountDisplay } from '@/utils/userIdentity';
 import RollingNumber from '@/components/ui/RollingNumber.vue';
 import Button from '@/components/ui/Button.vue';
 import LogoutConfirmDialog from '@/components/profile/LogoutConfirmDialog.vue';
+import AccountSwitcherDialog from '@/components/profile/AccountSwitcherDialog.vue';
 import Popover from '@/components/ui/Popover.vue';
 import { useUserStore } from '@/stores/user';
 import { useLoginDeviceStore } from '@/stores/loginDevices';
+import { getAccountVipStatus } from '@/utils/accountVip';
 import { formatListeningDuration, getGradeProgress } from '../../shared/profileStats';
 
 const user = useUserStore();
@@ -18,7 +24,9 @@ const router = useRouter();
 const route = useRoute();
 const open = ref(false);
 const confirmLogout = ref(false);
+const accountSwitcherOpen = ref(false);
 const detail = computed(() => user.info?.extendsInfo?.detail ?? {});
+const identity = computed(() => getAccountDisplay(user.isLoggedIn ? user.info : null));
 const grade = computed(() => getGradeProgress(detail.value));
 const duration = computed(() => formatListeningDuration(detail.value.d_sec, detail.value.duration));
 const signature = computed(() =>
@@ -41,15 +49,29 @@ const stats = computed(() =>
     .map((item) => ({ label: item.label, value: Number(item.value).toLocaleString() })),
 );
 const memberships = computed(() => {
-  const entries = user.info?.extendsInfo?.vip?.busi_vip;
-  if (!Array.isArray(entries)) return [];
-  return entries
-    .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object')
-    .filter((entry) => entry.is_vip === 1 && ['tvip', 'svip'].includes(String(entry.product_type)))
+  const info = user.info?.extendsInfo?.vip ?? {};
+  const status = getAccountVipStatus(info);
+  return [
+    { type: 'suvip', label: '超级VIP', active: status.superVip, endTime: info.su_vip_end_time },
+    { type: 'dvip', label: '豪华VIP', active: status.deluxeVip, endTime: info.vip_end_time },
+    {
+      type: 'svip',
+      label: '概念会员',
+      active: !!status.conceptVip,
+      endTime: status.conceptVip?.vip_end_time,
+    },
+    {
+      type: 'tvip',
+      label: '畅听会员',
+      active: !!status.musicVip,
+      endTime: status.musicVip?.vip_end_time,
+    },
+  ]
+    .filter((entry) => entry.active)
     .map((entry) => ({
-      type: String(entry.product_type),
-      label: entry.product_type === 'svip' ? '概念会员' : '畅听会员',
-      expires: formatExpiry(entry.vip_end_time),
+      type: entry.type,
+      label: entry.label,
+      expires: formatExpiry(entry.endTime) || '已开通',
     }));
 });
 function formatExpiry(value: unknown) {
@@ -63,13 +85,11 @@ watch(open, (value) => {
   void user.fetchUserInfoOnce();
   void user.fetchGradeInfo();
 });
-watch(
-  () => [user.accountRevision, route.fullPath],
-  () => {
-    open.value = false;
-    confirmLogout.value = false;
-  },
-);
+watch([...userSessionSources(user), () => route.fullPath], () => {
+  open.value = false;
+  confirmLogout.value = false;
+  accountSwitcherOpen.value = false;
+});
 const navigate = (path: string) => {
   open.value = false;
   void router.push(path);
@@ -78,11 +98,15 @@ const requestLogout = () => {
   open.value = false;
   confirmLogout.value = true;
 };
-const logout = () => {
+const requestAccountSwitch = () => {
+  open.value = false;
+  accountSwitcherOpen.value = true;
+};
+const logout = (keepAccount: boolean) => {
   confirmLogout.value = false;
   devices.reset();
-  user.logout();
-  void router.push('/main/home');
+  user.logout({ keepAccount });
+  void router.push('/main');
 };
 </script>
 
@@ -100,17 +124,29 @@ const logout = () => {
       <button
         type="button"
         class="action-icon account-trigger"
-        aria-label="个人信息"
+        aria-label="个人信息与账号切换"
         aria-haspopup="dialog"
         :aria-expanded="open"
       >
-        <Icon :icon="iconChevronDown" :width="18" :height="18" :class="{ 'is-open': open }" />
+        <Icon
+          :icon="iconChevronDown"
+          :width="18"
+          :height="18"
+          class="account-trigger-chevron"
+          :class="{ 'is-open': open }"
+          aria-hidden="true"
+        />
       </button>
     </template>
     <section class="account-panel" aria-label="账号信息">
       <template v-if="user.isLoggedIn && user.info">
         <header class="account-identity">
-          <Avatar :src="user.info.pic" :size="44" class="rounded-full" />
+          <UserAvatar
+            :src="user.info.pic"
+            :size="44"
+            :identity-icon="identity.avatarIcon"
+            :identity-label="identity.avatarLabel"
+          />
           <div class="account-name">
             <div class="account-name-line">
               <strong>{{ user.info.nickname }}</strong
@@ -144,13 +180,20 @@ const logout = () => {
         <footer class="account-actions">
           <Button
             variant="secondary"
-            size="none"
+            size="default"
             class="account-action"
             @click="navigate('/main/profile')"
           >
             个人主页<Icon :icon="iconChevronRight" :width="14" />
           </Button>
-          <Button variant="secondary" size="none" class="account-action" @click="requestLogout"
+          <Button
+            variant="secondary"
+            size="default"
+            class="account-action"
+            @click="requestAccountSwitch"
+            >切换账号</Button
+          >
+          <Button variant="secondary" size="default" class="account-action" @click="requestLogout"
             >退出登录</Button
           >
         </footer>
@@ -160,10 +203,14 @@ const logout = () => {
         <strong>登录 EchoMusic</strong>
         <span>查看个人资料，同步你的音乐收藏</span>
         <Button @click="navigate('/login')">登录账号</Button>
+        <Button v-if="user.savedAccounts.length" variant="ghost" @click="requestAccountSwitch"
+          >切换账号</Button
+        >
       </div>
     </section>
   </Popover>
   <LogoutConfirmDialog v-model:open="confirmLogout" @confirm="logout" />
+  <AccountSwitcherDialog v-model:open="accountSwitcherOpen" />
 </template>
 
 <style scoped>
@@ -179,7 +226,11 @@ const logout = () => {
 .account-trigger:hover {
   color: var(--color-text-main);
 }
-.account-trigger svg {
+.account-trigger:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.account-trigger-chevron {
   transition: transform var(--motion-duration-fast) var(--motion-ease-standard);
 }
 .account-trigger .is-open {
@@ -327,8 +378,6 @@ const logout = () => {
   justify-content: center;
   align-items: center;
   gap: 5px;
-  height: 34px;
-  padding: 0 10px;
   border-radius: var(--radius-control);
   font-size: 12px;
   font-weight: 500;
@@ -345,7 +394,7 @@ const logout = () => {
   color: var(--color-text-secondary);
 }
 @media (prefers-reduced-motion: reduce) {
-  .account-trigger svg {
+  .account-trigger-chevron {
     transition: none;
   }
 }

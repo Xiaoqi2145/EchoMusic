@@ -1,6 +1,8 @@
 import { ipcRegistry } from './registry';
+import { registerPluginResourceHandlers } from './pluginResources';
 import { registerPluginTcpHandlers } from './pluginTcp';
-import { BrowserWindow, dialog, type OpenDialogOptions, type WebContents } from 'electron';
+import { BrowserWindow, type OpenDialogOptions, type WebContents } from 'electron';
+import { showOpenDialogSafely } from './dialogHost';
 import type {
   PluginAssetSourceResult,
   PluginAppIconRefreshResult,
@@ -209,14 +211,8 @@ const sanitizeDialogOptions = (
   properties,
 });
 
-const showPluginOpenDialog = async (
-  context: IpcContext,
-  options: OpenDialogOptions,
-): Promise<PluginDialogResult> => {
-  const win = context.getMainWindow();
-  const result = win
-    ? await dialog.showOpenDialog(win, options)
-    : await dialog.showOpenDialog(options);
+const showPluginOpenDialog = async (options: OpenDialogOptions): Promise<PluginDialogResult> => {
+  const result = await showOpenDialogSafely(options);
   return {
     canceled: result.canceled,
     paths: result.filePaths,
@@ -224,6 +220,7 @@ const showPluginOpenDialog = async (
 };
 
 export const registerPluginHandlers = (context: IpcContext) => {
+  registerPluginResourceHandlers();
   registerPluginTcpHandlers(assertPluginTcpAccess);
   const refreshPluginAppIcons = (options?: { force?: boolean }): PluginAppIconRefreshResult => {
     refreshAppIconConfig();
@@ -242,9 +239,8 @@ export const registerPluginHandlers = (context: IpcContext) => {
     return result;
   };
 
-  ipcRegistry.registerHandler(
-    'plugins:list',
-    (): Promise<PluginListResult> => refreshPluginMetadata(),
+  ipcRegistry.registerHandler('plugins:list', (): Promise<PluginListResult> =>
+    refreshPluginMetadata(),
   );
   ipcRegistry.registerHandler('plugins:get-directory', (): string => getPluginDirectory());
   ipcRegistry.registerHandler('plugins:open-directory', (): string => openPluginDirectory());
@@ -313,7 +309,6 @@ export const registerPluginHandlers = (context: IpcContext) => {
     'plugins:dialog:select-directory',
     (_event, options?: PluginOpenDialogOptions): Promise<PluginDialogResult> =>
       showPluginOpenDialog(
-        context,
         sanitizeDialogOptions(options, [
           'openDirectory',
           ...(options?.multiple ? ['multiSelections' as const] : []),
@@ -324,7 +319,6 @@ export const registerPluginHandlers = (context: IpcContext) => {
     'plugins:dialog:select-files',
     (_event, options?: PluginOpenDialogOptions): Promise<PluginDialogResult> =>
       showPluginOpenDialog(
-        context,
         sanitizeDialogOptions(options, [
           'openFile',
           ...(options?.multiple ? ['multiSelections' as const] : []),
@@ -403,12 +397,7 @@ export const registerPluginHandlers = (context: IpcContext) => {
       event,
       pluginId: string,
       options: PluginProcessLaunchOptions,
-    ): Promise<PluginProcessLaunchResult> =>
-      launchPluginProcess(
-        pluginId,
-        options,
-        BrowserWindow.fromWebContents(event.sender) ?? context.getMainWindow(),
-      ),
+    ): Promise<PluginProcessLaunchResult> => launchPluginProcess(pluginId, options),
   );
   ipcRegistry.registerHandler(
     'plugins:process:terminate',
@@ -649,9 +638,13 @@ export const registerPluginHandlers = (context: IpcContext) => {
   );
   ipcRegistry.registerHandler(
     'plugins:uninstall',
-    async (_event, pluginId: string): Promise<PluginUninstallResult> => {
+    async (
+      _event,
+      pluginId: string,
+      options?: { removeData?: boolean },
+    ): Promise<PluginUninstallResult> => {
       closePluginWindows(pluginId);
-      const result = await uninstallPlugin(pluginId);
+      const result = await uninstallPlugin(pluginId, options);
       if (result.ok) refreshPluginAppIcons({ force: true });
       return result;
     },
@@ -660,9 +653,8 @@ export const registerPluginHandlers = (context: IpcContext) => {
     'plugins:startup:mark',
     (_event, pluginIds: string[]): PluginReportFailureResult => markPluginStartup(pluginIds),
   );
-  ipcRegistry.registerHandler(
-    'plugins:startup:clear',
-    (): PluginReportFailureResult => clearPluginStartup(),
+  ipcRegistry.registerHandler('plugins:startup:clear', (): PluginReportFailureResult =>
+    clearPluginStartup(),
   );
   ipcRegistry.registerHandler(
     'plugins:active-session:set',
@@ -712,9 +704,8 @@ export const registerPluginHandlers = (context: IpcContext) => {
     if (result.ok && isPluginAppIconStorageKey(key)) refreshPluginAppIcons({ force: true });
     return result;
   });
-  ipcRegistry.registerHandler(
-    'plugins:icons:refresh',
-    (): PluginAppIconRefreshResult => refreshPluginAppIcons({ force: true }),
+  ipcRegistry.registerHandler('plugins:icons:refresh', (): PluginAppIconRefreshResult =>
+    refreshPluginAppIcons({ force: true }),
   );
   ipcRegistry.registerHandler(
     'plugins:icons:restore-default-desktop',

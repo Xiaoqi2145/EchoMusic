@@ -96,6 +96,8 @@ export const mapTopSong = (json: unknown): Song => {
       : parseIntSafe(
           pickValue(
             record.timelength,
+            // 部分推荐流（如概念版 /ai/recommend/song）把毫秒时长只放在 audio_info 里
+            audioInfo.timelength,
             record.duration,
             audioInfo.duration_128,
             audioInfo.duration,
@@ -227,8 +229,8 @@ export const mapTopSong = (json: unknown): Song => {
         '',
       ),
     ),
-    privilege: parseOptionalInt(pickValue(record.privilege, undefined)),
-    payType: parseOptionalInt(pickValue(record.pay_type, undefined)),
+    privilege: parseOptionalInt(pickValue(record.privilege, audioInfo.privilege, undefined)),
+    payType: parseOptionalInt(pickValue(record.pay_type, audioInfo.pay_type, undefined)),
     oldCpy: parseOptionalInt(pickValue(record.old_cpy, record.media_old_cpy, undefined)),
     relateGoods,
     recDesc: normalizeText(readString(pickValue(recSongInfo.rec_desc, recSongInfo.recDesc, ''))),
@@ -702,6 +704,9 @@ export const mapSearchSong = (json: unknown): Song => {
     cover,
     audioUrl: '',
     hash: readString(pickValue(record.FileHash, '')),
+    // 搜索结果没有独立的 album_audio_id 字段，MixSongID 即曲库的 album_audio_id。
+    // 保留下来，资源被上游移除后播放端才能用 tracker 重新映射到现存文件。
+    albumAudioId: readPositiveId(record.MixSongID, record.album_audio_id) || undefined,
     mvHash: readString(pickValue(record.video_hash, record.mvhash, record.MVHash, ''), ''),
     mixSongId: parseIntSafe(pickValue(record.MixSongID, 0)),
     fileId: parseOptionalInt(
