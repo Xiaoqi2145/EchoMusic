@@ -36,6 +36,9 @@ function fixture(api = {}) {
   const deps = {
     vue: { ...vue, onMounted() {}, onUnmounted() {} },
     'vue-router': { useRouter: () => ({ currentRoute: vue.ref({ query: {} }) }) },
+    '@/stores/setting': {
+      useSettingStore: () => ({ autoReceiveVip: false, vipClaimEnabled: false }),
+    },
     '@/stores/user': {
       useUserStore: () => ({
         isLoggedIn: false,

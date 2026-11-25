@@ -90,6 +90,9 @@ function fixture(t) {
     vue: { ...vue, onMounted() {}, onUnmounted: (fn) => unmounts.push(fn) },
     'vue-router': { useRouter: () => ({ push() {} }) },
     '@/utils/userSession': sessionModule.exports,
+    '@/stores/setting': {
+      useSettingStore: () => ({ autoReceiveVip: false, vipClaimEnabled: false }),
+    },
     '@/stores/user': { useUserStore: () => user },
     '@/stores/loginDevices': { useLoginDeviceStore: () => devices },
     '@/stores/toast': {

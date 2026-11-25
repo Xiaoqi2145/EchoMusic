@@ -6,6 +6,7 @@ defineOptions({ name: 'profile' });
 import { computed, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue';
 import { captureUserSession } from '@/utils/userSession';
 import { useRouter } from 'vue-router';
+import { useSettingStore } from '@/stores/setting';
 import { useUserStore } from '@/stores/user';
 import { useLoginDeviceStore, type LoginDeviceSession } from '@/stores/loginDevices';
 import Button from '@/components/ui/Button.vue';
@@ -41,6 +42,7 @@ import { normalizeCoverUrl } from '@/utils/cover';
 import {
   iconChevronLeft,
   iconChevronRight,
+  iconCheck,
   iconHeadphones,
   iconInfo,
   iconLogOut,
@@ -79,7 +81,17 @@ interface DetailState {
   [key: string]: unknown;
 }
 
+interface ProfileMembershipCard {
+  label: string;
+  vip: VipLevelInfo | undefined;
+  icon: typeof iconDiamond;
+  kind: 'music' | 'concept';
+  claimed: boolean;
+  claimTarget: 'tvip' | 'svip';
+}
+
 const router = useRouter();
+const settingStore = useSettingStore();
 const userStore = useUserStore();
 const loginDeviceStore = useLoginDeviceStore();
 const toastStore = useToastStore();
@@ -343,6 +355,24 @@ const resetProfileState = () => {
 
 const tvip = computed(() => busiVip.value.find((v) => v.product_type === 'tvip' && v.is_vip === 1));
 const svip = computed(() => busiVip.value.find((v) => v.product_type === 'svip' && v.is_vip === 1));
+const membershipCards = computed<ProfileMembershipCard[]>(() => [
+  {
+    label: '畅听会员',
+    vip: tvip.value,
+    icon: iconHeadphones,
+    kind: 'music',
+    claimed: userStore.isTvipClaimedToday,
+    claimTarget: 'tvip',
+  },
+  {
+    label: '概念会员',
+    vip: svip.value,
+    icon: iconDiamond,
+    kind: 'concept',
+    claimed: userStore.isSvipClaimedToday,
+    claimTarget: 'svip',
+  },
+]);
 
 const gender = computed(() => {
   const g = detail.value?.gender;
@@ -1336,6 +1366,10 @@ const loadData = async () => {
   try {
     await userStore.fetchUserInfo();
     if (!isCurrent()) return;
+    if (settingStore.vipClaimEnabled) {
+      await userStore.refreshDailyVipClaimStatus();
+      if (!isCurrent()) return;
+    }
     // 并行刷新听歌等级信息（等级/积分），不阻塞主流程
     void userStore.fetchGradeInfo();
     if (!isCurrent()) return;
@@ -1346,6 +1380,41 @@ const loadData = async () => {
     if (isCurrent()) logger.error('Profile', 'Load Data Error:', e);
   } finally {
     if (isCurrent()) isLoading.value = false;
+  }
+
+  if (settingStore.autoReceiveVip && settingStore.vipClaimEnabled && userStore.isLoggedIn) {
+    await userStore.autoReceiveVipIfNeeded();
+  }
+};
+
+const refreshCurrentTrackAfterVip = async () => {
+  try {
+    const { usePlayerStore } = await import('@/stores/player');
+    const playerStore = usePlayerStore();
+    if (playerStore.currentTrackId && !playerStore.isLoading) {
+      await playerStore.refreshCurrentTrack();
+    }
+  } catch (e) {
+    logger.warn('Profile', 'Failed to refresh current playback after VIP change:', e);
+  }
+};
+
+const handleClaimMembership = async (target: 'tvip' | 'svip') => {
+  if (!settingStore.vipClaimEnabled || !userStore.isLoggedIn) return;
+  const claimed = target === 'tvip' ? userStore.isTvipClaimedToday : userStore.isSvipClaimedToday;
+  if (claimed || (target === 'svip' && !userStore.isTvipClaimedToday)) return;
+  isLoading.value = true;
+  try {
+    const success = await userStore.claimDailyVip(target);
+    if (success) {
+      await loadData();
+      await refreshCurrentTrackAfterVip();
+      toastStore.success(target === 'tvip' ? '畅听会员已领取' : '概念会员已升级');
+    } else {
+      toastStore.warning(target === 'tvip' ? '畅听会员领取失败' : '概念会员升级失败');
+    }
+  } finally {
+    isLoading.value = false;
   }
 };
 
@@ -1590,13 +1659,17 @@ onUnmounted(() => {
               </dl>
               <section class="profile-memberships" aria-label="会员状态">
                 <article
-                  v-for="membership in [
-                    { label: '畅听会员', vip: tvip, icon: iconHeadphones, kind: 'music' },
-                    { label: '概念会员', vip: svip, icon: iconDiamond, kind: 'concept' },
-                  ]"
+                  v-for="membership in membershipCards"
                   :key="membership.kind"
                   class="profile-membership"
-                  :class="{ 'is-active': !!membership.vip }"
+                  :class="{
+                    'is-active': !!membership.vip || membership.claimed,
+                    'is-claimable':
+                      settingStore.vipClaimEnabled && !membership.vip && !membership.claimed,
+                  }"
+                  @click="
+                    settingStore.vipClaimEnabled && handleClaimMembership(membership.claimTarget)
+                  "
                 >
                   <span class="profile-membership-icon" :class="`is-${membership.kind}`"
                     ><Icon :icon="membership.icon" width="20" height="20"
@@ -1632,8 +1705,22 @@ onUnmounted(() => {
                         </dl>
                       </Popover>
                     </div>
-                    <p v-else class="profile-expiry">未开通</p>
+                    <p v-else class="profile-expiry">
+                      {{
+                        settingStore.vipClaimEnabled && membership.claimed
+                          ? '今日已领取'
+                          : settingStore.vipClaimEnabled
+                            ? '点击领取'
+                            : '未开通'
+                      }}
+                    </p>
                   </div>
+                  <span
+                    v-if="settingStore.vipClaimEnabled && (membership.vip || membership.claimed)"
+                    class="profile-claim-check"
+                  >
+                    <Icon :icon="iconCheck" width="16" height="16" />
+                  </span>
                 </article>
               </section>
             </section>
@@ -2352,6 +2439,19 @@ onUnmounted(() => {
 }
 .profile-membership.is-active .is-concept {
   color: color-mix(in srgb, var(--state-warning) 68%, var(--color-text-main));
+}
+.profile-membership.is-claimable {
+  cursor: pointer;
+}
+.profile-membership.is-claimable:hover {
+  background: var(--control-hover-bg);
+}
+.profile-claim-check {
+  display: grid;
+  place-items: center;
+  flex: none;
+  margin-left: auto;
+  color: var(--state-success);
 }
 .profile-membership-copy {
   min-width: 0;

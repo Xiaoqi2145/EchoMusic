@@ -1,11 +1,15 @@
 import { defineStore } from 'pinia';
 import {
+  claimDayVip,
   getUserDetail,
   getUserFollow,
   getUserGradeInfo,
   getUserVipDetail,
+  getVipMonthRecord,
+  getServerNow,
   updateUserAvatar,
   updateUserProfile,
+  upgradeDayVip,
   type UpdateUserProfileParams,
 } from '@/api/user';
 import { useListenReportStore } from '@/stores/listenReport';
@@ -14,6 +18,16 @@ import { mapUser } from '@/utils/mappers';
 import logger from '@/utils/logger';
 
 export type UserInfo = User;
+
+type DailyVipClaimTarget = 'tvip' | 'svip';
+const VIP_RECORD_ALREADY_EXISTS = 297002;
+
+export const formatChinaDate = (value: number): string => {
+  if (!Number.isFinite(value) || value <= 0) return '';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  return new Date(date.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+};
 
 // 听歌等级字段白名单：合并进用户档案 detail 时仅取这些字段，
 // 避免覆盖档案原有字段（如 detail.duration 的语义/单位与 grade duration 不同）
@@ -39,6 +53,22 @@ const asApiPayload = (value: unknown): ApiPayload | null => {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+};
+
+const resolveServerTimestamp = (payload: unknown): number | null => {
+  if (!isRecord(payload)) return null;
+  const data = isRecord(payload.data) ? payload.data : payload;
+  for (const candidate of [
+    data.now,
+    data.time,
+    data.timestamp,
+    data.server_time,
+    data.serverTime,
+  ]) {
+    const value = Number(candidate);
+    if (Number.isFinite(value) && value > 0) return value > 1e12 ? value : value * 1000;
+  }
+  return null;
 };
 
 const readMutationString = (payload: Record<string, unknown>, key: string): string => {
@@ -108,6 +138,9 @@ export const useUserStore = defineStore('user', {
     isLoggedIn: false,
     hasFetchedUserInfo: false,
     isFetchingUserInfo: false,
+    isTvipClaimedToday: false,
+    isSvipClaimedToday: false,
+    isAutoClaimingVip: false,
     followedArtistIds: new Set<string>(),
     hasFetchedFollowedArtists: false,
     accountRevision: 0,
@@ -122,6 +155,9 @@ export const useUserStore = defineStore('user', {
           state.accountRevision += 1;
           state.hasFetchedUserInfo = false;
           state.isFetchingUserInfo = false;
+          state.isTvipClaimedToday = false;
+          state.isSvipClaimedToday = false;
+          state.isAutoClaimingVip = false;
           state.followedArtistIds = new Set();
           state.hasFetchedFollowedArtists = false;
         }
@@ -129,6 +165,8 @@ export const useUserStore = defineStore('user', {
         state.isLoggedIn = !!nextInfo.token;
         if (!nextInfo.token) {
           state.hasFetchedUserInfo = false;
+          state.isTvipClaimedToday = false;
+          state.isSvipClaimedToday = false;
           state.followedArtistIds = new Set();
           state.hasFetchedFollowedArtists = false;
         }
@@ -237,6 +275,106 @@ export const useUserStore = defineStore('user', {
       }
     },
 
+    async getServerToday(): Promise<string> {
+      try {
+        const timestamp = resolveServerTimestamp(await getServerNow());
+        const today = timestamp === null ? '' : formatChinaDate(timestamp);
+        if (today) return today;
+      } catch (e) {
+        logger.warn('UserStore', 'Failed to get server time, using local time', e);
+      }
+      return formatChinaDate(Date.now());
+    },
+
+    async refreshDailyVipClaimStatus() {
+      if (!this.isLoggedIn) return false;
+      const revision = this.accountRevision;
+      try {
+        const response = (await getVipMonthRecord()) as unknown;
+        if (!this.isLoggedIn || revision !== this.accountRevision) return false;
+        const payload = asApiPayload(response);
+        if (payload?.status !== 1) return false;
+        const data = isRecord(payload.data) ? payload.data : {};
+        const records = Array.isArray(data.list) ? data.list : [];
+        const today = await this.getServerToday();
+        if (!this.isLoggedIn || revision !== this.accountRevision || !today) return false;
+        this.isTvipClaimedToday = records.some((record) => {
+          if (!isRecord(record)) return false;
+          return [record.day, record.receive_day, record.date].some(
+            (value) => String(value ?? '') === today,
+          );
+        });
+        this.isSvipClaimedToday = false;
+        return true;
+      } catch (e) {
+        logger.warn('UserStore', 'Failed to load daily VIP claim status:', e);
+        return false;
+      }
+    },
+
+    async claimDailyVip(target: DailyVipClaimTarget = 'tvip') {
+      if (!this.isLoggedIn) return false;
+      const revision = this.accountRevision;
+      if (target === 'svip' && !this.isTvipClaimedToday) return false;
+      if (target === 'tvip' ? this.isTvipClaimedToday : this.isSvipClaimedToday) return true;
+      try {
+        if (target === 'tvip') {
+          const response = (await claimDayVip(await this.getServerToday())) as unknown;
+          if (!this.isLoggedIn || revision !== this.accountRevision) return false;
+          if (!isRecord(response) || Number(response.status) !== 1) return false;
+          this.isTvipClaimedToday = true;
+        } else {
+          const response = (await upgradeDayVip()) as unknown;
+          if (!this.isLoggedIn || revision !== this.accountRevision) return false;
+          const alreadyClaimed =
+            isRecord(response) && Number(response.error_code) === VIP_RECORD_ALREADY_EXISTS;
+          if (!isRecord(response) || (Number(response.status) !== 1 && !alreadyClaimed))
+            return false;
+          this.isSvipClaimedToday = true;
+        }
+        try {
+          await this.fetchUserInfo();
+        } catch (e) {
+          logger.warn('UserStore', `Refresh profile after daily ${target} claim failed:`, e);
+        }
+        return this.isLoggedIn && revision === this.accountRevision;
+      } catch (e) {
+        logger.warn('UserStore', `Claim daily ${target} failed:`, e);
+        return false;
+      }
+    },
+
+    async autoReceiveVipIfNeeded() {
+      if (!this.isLoggedIn || this.isAutoClaimingVip) return false;
+      const revision = this.accountRevision;
+      this.isAutoClaimingVip = true;
+      try {
+        if (!this.info) await this.fetchUserInfo();
+        if (!this.isLoggedIn || !this.info || revision !== this.accountRevision) return false;
+        const vip = this.info.extendsInfo?.vip;
+        const record = isRecord(vip) ? vip : {};
+        if (Number(record.vip_type) > 0 || Number(record.svip_level) > 0) {
+          await this.refreshDailyVipClaimStatus();
+          return this.isLoggedIn && revision === this.accountRevision && this.isTvipClaimedToday;
+        }
+        await this.refreshDailyVipClaimStatus();
+        if (!this.isLoggedIn || revision !== this.accountRevision) return false;
+        if (!(await this.claimDailyVip('tvip'))) return false;
+        if (!this.isLoggedIn || revision !== this.accountRevision) return false;
+        await this.refreshDailyVipClaimStatus();
+        return this.isLoggedIn && revision === this.accountRevision
+          ? await this.claimDailyVip('svip')
+          : false;
+      } finally {
+        if (revision === this.accountRevision) this.isAutoClaimingVip = false;
+      }
+    },
+
+    setClaimStatus(tvip: boolean, svip: boolean) {
+      this.isTvipClaimedToday = tvip;
+      this.isSvipClaimedToday = svip;
+    },
+
     async updateProfile(params: UpdateUserProfileParams) {
       if (!this.isLoggedIn || !this.info) throw new Error('请先登录后再修改个人资料');
       const revision = this.accountRevision;
@@ -331,6 +469,9 @@ export const useUserStore = defineStore('user', {
       this.isLoggedIn = false;
       this.hasFetchedUserInfo = false;
       this.isFetchingUserInfo = false;
+      this.isTvipClaimedToday = false;
+      this.isSvipClaimedToday = false;
+      this.isAutoClaimingVip = false;
       this.followedArtistIds = new Set();
       this.hasFetchedFollowedArtists = false;
       // 清空听歌时长上报状态，避免跨账号串号
@@ -384,6 +525,7 @@ export const useUserStore = defineStore('user', {
     omit: [
       'hasFetchedUserInfo',
       'isFetchingUserInfo',
+      'isAutoClaimingVip',
       'followedArtistIds',
       'hasFetchedFollowedArtists',
       'accountRevision',

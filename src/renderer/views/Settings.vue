@@ -34,6 +34,7 @@ import { sectionTitles, shortcutItems } from './settings/constants';
 const settingStore = useSettingStore();
 const updateStore = useUpdateStore();
 const desktopLyricStore = useDesktopLyricStore();
+const vipClaimFeatureVisible = computed(() => settingStore.vipClaimEnabled === true);
 const showDisclaimer = ref(false);
 const currentPlatform = window.electron?.platform;
 
@@ -386,6 +387,7 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
     order: 1150,
     component: ExperimentalSettingsSection,
     searchKeywords: [
+      ...(vipClaimFeatureVisible.value ? ['自动领取 VIP', '每日 VIP'] : []),
       '页面缓存',
       '最大缓存页面数',
       '日志级别',

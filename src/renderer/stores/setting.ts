@@ -188,6 +188,7 @@ export const useSettingStore = defineStore('setting', {
     exclusiveAudioDevice: false,
     outputDeviceStatus: 'idle' as OutputDeviceStatus,
     outputDeviceStatusMessage: '',
+    autoReceiveVip: false,
     pauseOnOutputDeviceDisconnect: false,
     networkPlaybackEnabled: false,
     showAudioQualityBadge: true,
@@ -274,6 +275,8 @@ export const useSettingStore = defineStore('setting', {
     lyricOffsetStep: 0.1,
     // DevTools 开关
     devToolsEnabled: false,
+    // 每日 VIP 领取入口：默认隐藏，在关于页连续点击版本号 5 次开启。
+    vipClaimEnabled: false,
   }),
   getters: {
     floatingSurfaceFrosted: () => useThemeStore().floatingSurfaceFrosted,
@@ -754,6 +757,9 @@ export const useSettingStore = defineStore('setting', {
     },
     acceptUserAgreement() {
       this.userAgreementAccepted = true;
+    },
+    setVipClaimEnabled(enabled: boolean) {
+      this.vipClaimEnabled = enabled === true;
     },
     // 获取系统字体列表
     async fetchSystemFonts(): Promise<string[]> {

@@ -4,6 +4,7 @@ import Tooltip from '@/components/ui/Tooltip.vue';
 defineOptions({ name: 'login-page' });
 import { ref, onMounted, onUnmounted, reactive, watch } from 'vue';
 import { useRouter } from 'vue-router';
+import { useSettingStore } from '@/stores/setting';
 import { useUserStore } from '@/stores/user';
 import {
   getLoginQrKey,
@@ -51,6 +52,7 @@ import {
 } from '@/icons';
 
 const router = useRouter();
+const settingStore = useSettingStore();
 const userStore = useUserStore();
 
 type LoginMethod = 'kugou' | 'sms' | 'account' | 'qq' | 'wechat';
@@ -111,6 +113,13 @@ const completeLogin = (data: Record<string, unknown>) => {
   invalidateQrSession();
   userStore.handleLoginSuccess(data);
   completeKugouLoginVerification();
+
+  if (settingStore.autoReceiveVip && settingStore.vipClaimEnabled) {
+    void userStore
+      .fetchUserInfoOnce()
+      .then(() => userStore.autoReceiveVipIfNeeded())
+      .catch((e) => logger.warn('Login', 'Auto receive VIP skipped:', e));
+  }
 
   void closeTransientView(router, { query: router.currentRoute.value.query });
 };

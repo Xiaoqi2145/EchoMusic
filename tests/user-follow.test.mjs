@@ -77,6 +77,9 @@ function fixture() {
     vue: { ...vue, onMounted() {}, onUnmounted() {} },
     '@/utils/userSession': sessionModule.exports,
     'vue-router': { useRouter: () => ({}) },
+    '@/stores/setting': {
+      useSettingStore: () => ({ autoReceiveVip: false, vipClaimEnabled: false }),
+    },
     '@/stores/user': { useUserStore: () => user },
     '@/stores/loginDevices': { useLoginDeviceStore: () => ({}) },
     '@/stores/toast': {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onUnmounted, ref } from 'vue';
 import { useSettingStore } from '@/stores/setting';
 import Button from '@/components/ui/Button.vue';
 import Switch from '@/components/ui/Switch.vue';
@@ -13,6 +13,43 @@ const settingStore = useSettingStore();
 
 const versionLabel = computed(() => settingStore.appVersion || '未知');
 const releaseChannelLabel = computed(() => (settingStore.isPrerelease ? 'Prerelease' : 'Release'));
+
+const versionClickCount = ref(0);
+const versionToggleLocked = ref(false);
+let versionToggleTimer: ReturnType<typeof setTimeout> | null = null;
+let versionClickResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+const lockVersionToggle = () => {
+  versionToggleLocked.value = true;
+  if (versionToggleTimer) clearTimeout(versionToggleTimer);
+  versionToggleTimer = setTimeout(() => {
+    versionToggleLocked.value = false;
+    versionToggleTimer = null;
+  }, 800);
+};
+
+const handleVersionClick = () => {
+  if (versionToggleLocked.value) return;
+  if (versionClickResetTimer) clearTimeout(versionClickResetTimer);
+  versionClickResetTimer = setTimeout(() => {
+    versionClickCount.value = 0;
+    versionClickResetTimer = null;
+  }, 2000);
+  versionClickCount.value += 1;
+  if (versionClickCount.value < 5) return;
+  versionClickCount.value = 0;
+  if (versionClickResetTimer) {
+    clearTimeout(versionClickResetTimer);
+    versionClickResetTimer = null;
+  }
+  settingStore.setVipClaimEnabled(settingStore.vipClaimEnabled !== true);
+  lockVersionToggle();
+};
+
+onUnmounted(() => {
+  if (versionToggleTimer) clearTimeout(versionToggleTimer);
+  if (versionClickResetTimer) clearTimeout(versionClickResetTimer);
+});
 
 defineProps<{
   isCheckingUpdate: boolean;
@@ -60,12 +97,17 @@ defineProps<{
     </div>
     <div class="settings-divider"></div>
     <div class="settings-item">
-      <div class="space-y-1 text-left min-w-0">
+      <button
+        type="button"
+        class="version-info-trigger space-y-1 text-left min-w-0"
+        aria-label="版本信息"
+        @click="handleVersionClick"
+      >
         <h3 class="font-semibold">当前版本</h3>
         <p class="text-sm text-text-secondary">
           Version v{{ versionLabel }} {{ releaseChannelLabel }}
         </p>
-      </div>
+      </button>
       <div class="flex items-center gap-2">
         <Button variant="unstyled" size="none" class="settings-action" @click="onShowChangelog">
           更新日志
@@ -117,3 +159,14 @@ defineProps<{
 </template>
 
 <style scoped src="../settingsSection.css"></style>
+
+<style scoped>
+.version-info-trigger {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  border-radius: 8px;
+}
+</style>
