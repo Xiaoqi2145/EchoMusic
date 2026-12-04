@@ -1,4 +1,5 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../src/shared/searchHighlight.ts';
 import { userIdentity } from './helpers/user-identity.mjs';
 import { userSessionWatch } from './helpers/user-session.mjs';
 import assert from 'node:assert/strict';
@@ -29,6 +30,7 @@ const constants = compile('../src/renderer/stores/playlist/constants.ts');
 const songUtils = compile('../src/renderer/utils/song.ts');
 const helpers = compile('../src/renderer/stores/playlist/helpers.ts', {
   '../../../shared/embeddedMetadata': embeddedTags,
+  '../../../shared/searchHighlight': searchHighlight,
   vue,
   '@/utils/song': songUtils,
   './constants': constants,
@@ -108,12 +110,19 @@ function setup(overrides = {}) {
       usePlaylistCoversStore: () => ({ updateFromPages: async () => {} }),
     },
     '@/utils/song': songUtils,
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      pluginFavoriteStateForSong: () => ({ favorite: false }),
+      setPluginFavoriteForSong: async () => false,
+    },
     './constants': constants,
   });
   const { userActions } = compile('../src/renderer/stores/playlist/userActions.ts', dependencies);
   const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {
     vue,
     pinia,
+    '@/stores/user': { useUserStore: () => user },
+    '@/utils/userSession': compile('../src/renderer/utils/userSession.ts'),
     './constants': constants,
     './helpers': helpers,
     './favoritesActions': { favoritesActions },

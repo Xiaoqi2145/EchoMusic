@@ -6,6 +6,7 @@ import { useSettingStore } from './setting';
 import { useToastStore } from './toast';
 import { useUserStore } from './user';
 import logger from '@/utils/logger';
+import { resolveAccountId } from '@/utils/userSession';
 import { normalizePlayerErrorPayload, PlayerEngine, type PlayerEngineEvents } from '@/utils/player';
 import type { Song } from '@/models/song';
 import type { PlayerErrorPayload } from '../../shared/playerError';
@@ -44,6 +45,14 @@ import {
   type PlayerEventName,
   type PlayerEventPayload,
 } from './player/events';
+import {
+  buildFavoriteViewEventKey,
+  favoriteExtensionsRevision,
+  resetPluginFavoriteExtensions,
+  resolveTrackFavoriteView,
+  setPluginFavoriteCurrentTrack,
+  setPluginFavoriteNoticeHandler,
+} from '@/plugins/favorites';
 import type { PlaybackSource, ResolvedAudioSource } from './player/types';
 import {
   buildMediaMeta,
@@ -80,7 +89,13 @@ export const usePlayerStore = defineStore(
     const settingStore = useSettingStore();
     const lyricStore = useLyricStore();
     const toastStore = useToastStore();
+    const userStore = useUserStore();
     watchPlaybackNoticeToasts(state, toastStore);
+    // 插件收藏操作的失败反馈统一走主程序 toast；注册表本身不依赖 store。
+    setPluginFavoriteNoticeHandler((message, warning) => {
+      if (warning) toastStore.warning(message);
+      else toastStore.info(message);
+    });
     let disposeRuntimeSessionSync: (() => void) | null = null;
     onScopeDispose(() => disposeRuntimeSessionSync?.());
     let resolveInitialization!: () => void;
@@ -99,6 +114,8 @@ export const usePlayerStore = defineStore(
     // 本地收听时长累计：与登录/远端上报无关，纯本地历史统计
     const localListenHistory = createListenHistory({
       now: () => performance.now(),
+      // 本地历史按账号隔离：计时起点与结算都绑定当时的账号
+      account: () => resolveAccountId(userStore),
       blocked: () =>
         !getPlaybackIsPlaying(state) ||
         getPlaybackIsLoading(state) ||
@@ -106,7 +123,8 @@ export const usePlayerStore = defineStore(
         state.stallRecovering ||
         state.nativeSeekActive ||
         state.seekTargetTime !== null,
-      record: (song, listenedMs) => useHistoryStore().addListenTime(song, listenedMs),
+      record: (song, listenedMs, account) =>
+        useHistoryStore().addListenTime(song, listenedMs, account),
       onError: (error) => logger.warn('PlayerStore', 'Local listen time settle failed', error),
     });
     // 页面关闭前尽力结算最后一段；强退/崩溃由 60s 周期结算兜底
@@ -245,6 +263,53 @@ export const usePlayerStore = defineStore(
       () => state.currentTrackId,
       () => emitPlayerEvent('trackchange'),
     );
+    // 插件收藏注册表跟随当前曲目：切歌取消旧曲目的在途读取并预读新曲目。
+    watch(
+      () => state.currentTrackSnapshot,
+      (track) => setPluginFavoriteCurrentTrack(track ?? null),
+    );
+    // 账号切换只作废在途操作与旧账号缓存，插件提供方注册本身保留。
+    watch(
+      () => userStore.accountRevision,
+      () => {
+        // 本地历史按账号隔离：先把切换前已累计的时长结算给旧账号，
+        // 之后的时长继续按新账号累计，避免跨账号串号。
+        localListenHistory.flush();
+        resetPluginFavoriteExtensions();
+      },
+    );
+    {
+      let lastFavoriteViewKey: string | null = null;
+      const emitFavoriteChangeIfNeeded = () => {
+        const view = resolveTrackFavoriteView(
+          state.currentTrackSnapshot ?? null,
+          (song) => playlistStore.isFavoriteSong(song),
+          playlistStore.favoritesLoaded,
+        );
+        // 去重键包含曲目身份：切到同收藏状态的另一首也需要通知订阅方。
+        const key = buildFavoriteViewEventKey(state.currentTrackSnapshot ?? null, view);
+        if (key === lastFavoriteViewKey) return;
+        lastFavoriteViewKey = key;
+        emitPlayerEvent('favoritechange', {
+          favorite: view.favorite,
+          favoriteAvailable: view.available,
+          favoriteKnown: view.known,
+          favoriteLoading: view.loading,
+          favoriteBusy: view.loading || view.busy,
+          favoriteError: view.error,
+        });
+      };
+      watch(
+        [
+          () => state.currentTrackId,
+          () => state.currentTrackSnapshot,
+          favoriteExtensionsRevision,
+          () => playlistStore.favorites,
+          () => playlistStore.favoritesLoaded,
+        ],
+        emitFavoriteChangeIfNeeded,
+      );
+    }
     watch(
       () => state.seekTimestamp,
       (next, prev) => {
@@ -1432,16 +1497,27 @@ export const usePlayerStore = defineStore(
             typeof payload?.startTime === 'number' && Number.isFinite(payload.startTime)
               ? Math.max(0, payload.startTime)
               : 0;
+          const expectedPath =
+            state.currentPlaybackSource?.url ?? state.currentAudioUrl ?? undefined;
+          // 引擎能力上报独立于绑定语义：file-loaded 的 capabilities 是引擎对当前实际
+          // 加载源的事实，任何采纳路径都必须消费，否则直播流会被误判为普通进度。
+          const liveFromPayload = () => payload?.capabilities?.timelineKind === 'live';
+          const isCurrentSourceEvent = () =>
+            payloadSeq != null &&
+            Number(payloadSeq) === Number(state.nativeTrackSeq) &&
+            !!expectedPath &&
+            (!payload?.path || payload.path === expectedPath);
           if (
             playbackManager.activateGaplessPreparedTransition(
               payloadSeq,
               payloadStartTime,
               payload?.transition,
             )
-          )
+          ) {
+            // gapless commit 不经过 bindNativeTrackLoad，能力上报在此补消费
+            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
             return;
-          const expectedPath =
-            state.currentPlaybackSource?.url ?? state.currentAudioUrl ?? undefined;
+          }
           if (
             state.awaitingTrackLoad &&
             (!expectedPath || (payload?.path && payload.path !== expectedPath))
@@ -1449,7 +1525,14 @@ export const usePlayerStore = defineStore(
             return;
           }
           // 新文件真正加载完成，解除切歌加载护栏，放行后续进度回报
-          if (!bindNativeTrackLoad(state, payloadSeq)) return;
+          if (!bindNativeTrackLoad(state, payloadSeq)) {
+            // 命令 ack 已完成绑定后到达的同源补充上报（如引擎迟到的真实事件）：
+            // 采信其能力上报；异源迟到事件仍按原样忽略。
+            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
+            return;
+          }
+          // 直播流时间轴（HLS live）：无时长、不可 seek，恢复播放需重新解析
+          state.isLiveStream = liveFromPayload();
           void playbackManager.completeEmbeddedMetadata();
           state.playbackEnded = false;
           setEnginePlaybackStatus(state, 'loading');

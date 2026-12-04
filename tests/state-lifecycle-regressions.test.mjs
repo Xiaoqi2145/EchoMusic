@@ -1,4 +1,5 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../src/shared/searchHighlight.ts';
 import { userIdentity } from './helpers/user-identity.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -270,10 +271,16 @@ function historyFixture(completeSongMetadata = async (songs) => songs) {
     '../src/renderer/stores/historyStore.ts',
     {
       '../../shared/embeddedMetadata': embeddedTags,
+      '../../shared/searchHighlight': searchHighlight,
       '../../shared/historyStats': historyStatsModule,
       '@/utils/logger': logger,
       '@/services/songMetadata': { completeSongMetadata },
       '@/utils/mappers/songMetadata': { needsSongMetadata: (song) => !!song.albumAudioId },
+      // 本地历史按账号隔离后，store 会读取当前账号键
+      '@/stores/user': {
+        useUserStore: () => ({ isLoggedIn: false, accountRevision: 0, info: null }),
+      },
+      '@/utils/userSession': compile('../src/renderer/utils/userSession.ts'),
     },
     { ...clock, electron: { storage } },
   ).useHistoryStore();

@@ -1508,6 +1508,11 @@ export const createPlaybackManager = (
       playlistStore.activeQueueId ??
       null;
     state.currentSourceQueueId = sourceQueueId;
+    // 真正起播也算一次队列使用（对齐上游 markActiveUsed）：使用记录按账号隔离，
+    // 避免“最近常听”把上个账号打开的队列算到当前账号头上。起播路径不会整份持久化
+    // 队列元数据，这里补一次 meta 写，把账号使用序号落库。
+    const usageQueue = playlistStore.recordPlaybackQueueUsage(sourceQueueId);
+    if (usageQueue) playlistStore.persistQueueMetaToStorage(usageQueue);
     if (!options?.preResolved) clearGaplessPreparedSource();
 
     if (!isPlayableSong(track)) {
@@ -1808,6 +1813,14 @@ export const createPlaybackManager = (
       return;
     }
 
+    // 直播流暂停恢复 = 重新加入直播：直播源的分片窗口已随时间前移，旧连接内容过期，
+    // 重走解析加载拿到新鲜 URL（对齐 next 版"恢复即重新加入"语义）。
+    if (state.isLiveStream) {
+      const { sourceQueueId, list } = getPlaybackSourceContext();
+      await playTrack(state.currentTrackId, list, { sourceQueueId });
+      return;
+    }
+
     state.isResuming = true;
     setPlaybackIntentPlayback(state, true);
     settingStore.syncPreventSleep(true);
@@ -1846,6 +1859,8 @@ export const createPlaybackManager = (
 
   const seek = (time: number): Promise<void> => {
     if (!Number.isFinite(time)) return Promise.resolve();
+    // 直播流时间轴不可 seek，直接忽略（引擎层同样有门禁）
+    if (state.isLiveStream) return Promise.resolve();
     fmAdvanceId++;
     const effectiveDuration = engine.duration > 0 ? engine.duration : state.duration;
     const targetTime = Math.max(0, Math.min(effectiveDuration, time));

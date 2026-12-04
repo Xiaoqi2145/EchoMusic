@@ -45,6 +45,24 @@ export interface Song {
   singers?: SongArtist[];
   album?: string;
   albumId?: string | number;
+  /** 搜索结果展示副标题（译名/曲目说明等，任意形态）；纯文本，不参与歌曲匹配。 */
+  auxiliary?: string;
+  /**
+   * 搜索结果歌名主体（服务端 OriSongName）；与 Next 一致，仅在搜索列表与后缀分开显示。
+   * 属于查询态呈现字段，播放与详情等场景仍使用 title/name。
+   */
+  searchTitle?: string;
+  /** 搜索结果歌名后缀（服务端 Suffix，如版本/备注，通常自带括号）；与歌名主体分开展示。 */
+  searchSuffix?: string;
+  /**
+   * 搜索关键词命中标记（服务端 <em> 文本，键为展示字段），仅用于搜索界面高亮。
+   * 属于查询上下文而非歌曲属性：禁止随歌曲持久化（见 shared/searchHighlight）。
+   */
+  highlights?: {
+    album?: string;
+    auxiliary?: string;
+    suffix?: string;
+  };
   duration: number;
   coverUrl: string;
   cover?: string;
@@ -70,6 +88,19 @@ export interface Song {
   cloudSortOrder?: number;
   cloudAudioSource?: CloudAudioSource;
   source?: string;
+  /**
+   * 插件自定义曲目的来源命名空间（由插件提供，例如 `station/demo`）。
+   * 是宿主判定“自定义曲目”的显式信号：未提供 sourceId 的入队歌曲按宿主
+   * 曲库歌曲处理；收藏回调中保留插件声明的原值，限定后的命名空间见 pluginSource。
+   * 声明 sourceId 后，宿主入队时会把 id 改写为全局唯一 id `<插件ID>:<sourceId>`。
+   */
+  sourceId?: string;
+  /**
+   * 插件自定义曲目的宿主限定来源命名空间（`<插件ID>/<sourceId>`）。
+   * 仅在插件通过播放/队列 API 入队且声明了 sourceId 时由宿主盖章，随队列持久化；
+   * 插件不得信任或自行伪造该字段（非本插件前缀会被宿主重写）。
+   */
+  pluginSource?: string;
   lyric?: string;
   /** Current reader tags for lyric selection; runtime only, excluded from queues/history. */
   embeddedMetadata?: { title?: string; artist?: string; lyric?: string };

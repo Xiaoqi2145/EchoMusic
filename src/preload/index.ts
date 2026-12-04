@@ -6,6 +6,7 @@ import type { AppInfoResult, UpdateDownloadResult, UpdateState } from '../shared
 import type { PlayMode } from '../shared/playback';
 import type { PlayerRuntimeSession, PlayerSessionRestore } from '../shared/playerSession';
 import type { TrackTransitionPlaybackInfo } from '../shared/trackTransition';
+import type { MediaCapabilitiesInfo } from '../shared/mediaCapabilities';
 import type { TaskbarLyricSettings, TaskbarLyricState } from '../shared/taskbar';
 import type { SleepTimerAction, SleepTimerActionResult } from '../shared/sleepTimer';
 import type {
@@ -171,6 +172,7 @@ import type {
 } from '../shared/plugins';
 import type {
   StorageAppendQueueItemsPayload,
+  StorageHistoryAccountPayload,
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
@@ -953,6 +955,7 @@ contextBridge.exposeInMainWorld('electron', {
         generation?: number;
         startTime?: number;
         transition?: TrackTransitionPlaybackInfo;
+        capabilities?: MediaCapabilitiesInfo;
       }) => void,
     ) => {
       const listener = (
@@ -964,6 +967,7 @@ contextBridge.exposeInMainWorld('electron', {
           generation?: number;
           startTime?: number;
           transition?: TrackTransitionPlaybackInfo;
+          capabilities?: MediaCapabilitiesInfo;
         },
       ) => func(payload);
       ipcRenderer.on('player:file-loaded', listener);
@@ -1772,11 +1776,17 @@ contextBridge.exposeInMainWorld('electron', {
         'storage:history:add-listen-time',
         payload,
       ),
-    getHistoryListenTotal: () =>
-      invokeWithPlainPayload<StorageHistoryListenTotalResult>('storage:history:get-listen-total'),
+    getHistoryListenTotal: (payload?: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageHistoryListenTotalResult>(
+        'storage:history:get-listen-total',
+        payload ?? {},
+      ),
     removeHistoryEntries: (payload: StorageHistoryRemoveEntriesPayload) =>
       invokeWithPlainPayload<StorageResetResult>('storage:history:remove-entries', payload),
-    clearHistory: () => ipcRenderer.invoke('storage:history:clear') as Promise<StorageResetResult>,
+    clearHistory: (payload?: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageResetResult>('storage:history:clear', payload ?? {}),
+    adoptHistoryLegacy: (payload: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageResetResult>('storage:history:adopt-legacy', payload),
     getKv: <T = unknown>(key: string) =>
       ipcRenderer.invoke('storage:kv:get', key) as Promise<T | null>,
     setKv: (key: string, value: unknown) =>

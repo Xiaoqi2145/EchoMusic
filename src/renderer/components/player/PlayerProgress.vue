@@ -3,13 +3,16 @@
 // PlayerBar 根组件模板中，会让整个常驻 PlayerBar（三组按钮条 + 多个 Popover +
 // 底部抽屉）跟着做全量 render + VNode diff。把进度相关状态全部收敛到本组件内，
 // 高频更新只重渲染本组件。
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
 import SliderRoot from '@/components/ui/SliderRoot.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
+import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
+import { useProgressPreview } from '@/composables/useProgressPreview';
+import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 
 const player = usePlayerStore();
 
@@ -45,58 +48,99 @@ const displayTime = computed(() =>
       : player.currentTime,
   ),
 );
+
+// hover 预览：指针位置实时换算时间与歌词
+const progressSliderRef = ref<InstanceType<typeof SliderRoot> | null>(null);
+const {
+  anchorEl: progressPreviewAnchor,
+  hoverClientX: progressPreviewPointerX,
+  visible: isProgressPreviewVisible,
+  previewTime: progressPreviewTime,
+  previewPercent: progressPreviewPercent,
+  handlePointerEnter: handleProgressPointerEnter,
+  handlePointerMove: handleProgressPointerMove,
+  handlePointerLeave: handleProgressPointerLeave,
+} = useProgressPreview({
+  anchorSource: progressSliderRef,
+  getDuration: () => player.duration,
+  pendingSeekTime,
+  isDragging: isDraggingSeek,
+});
 </script>
 
 <template>
   <!-- 进度条系统 - 动态伸缩至最大值 -->
   <div class="w-full max-w-120 flex items-center gap-3 px-1 h-3.5 min-w-0">
-    <span
-      class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-right tabular-nums"
-      >{{ displayTime }}</span
-    >
-    <SliderRoot
-      :model-value="progressValue"
-      :max="player.duration || 100"
-      :step="0.1"
-      :aria-busy="isProgressBusy"
-      :aria-label="progressAriaLabel"
-      class="echo-slider echo-slider-progress relative flex items-center flex-1 min-w-0 h-4 group/progress"
-      :data-dragging="isDraggingSeek"
-      @update:model-value="handleSeek"
-      @pointerdown.capture="handleSeekStart"
-      @value-commit="handleSeekCommit"
-      @pointerup="handleSeekEnd"
-      @pointercancel="handleSeekCancel"
-    >
-      <SliderTrack class="echo-slider-track">
-        <div class="climax-mark-layer">
-          <template v-for="(mark, index) in player.climaxMarks" :key="`${mark.start}-${index}`">
-            <span
-              class="climax-tick"
-              :style="{ left: `calc(${(mark.start * 100).toFixed(3)}% - 1px)` }"
-            >
-            </span>
-            <span
-              v-if="mark.end > mark.start"
-              class="climax-tick"
-              :style="{ left: `calc(${(mark.end * 100).toFixed(3)}% - 1px)` }"
-            >
-            </span>
-          </template>
-        </div>
-        <SliderRange class="echo-slider-range">
-          <ProgressBusyOverlay v-if="isProgressBusy" />
-        </SliderRange>
-      </SliderTrack>
-      <SliderThumb
-        class="echo-slider-thumb"
+    <!-- 直播流：无时长、不可 seek，时间紧贴 LIVE 徽标，整组居中于播放按钮下方（红=异常 黄=缓冲 绿=正常） -->
+    <div v-if="player.isLiveStream" class="flex-1 flex items-center justify-center gap-2 min-w-0">
+      <span class="text-[10px] font-medium text-text-secondary shrink-0 tabular-nums">{{
+        displayTime
+      }}</span>
+      <LiveStatusDot />
+    </div>
+    <template v-else>
+      <span
+        class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-right tabular-nums"
+        >{{ displayTime }}</span
+      >
+      <SliderRoot
+        ref="progressSliderRef"
+        :model-value="progressValue"
+        :max="player.duration || 100"
+        :step="0.1"
+        :aria-busy="isProgressBusy"
         :aria-label="progressAriaLabel"
-        :aria-valuetext="displayTime"
-      />
-    </SliderRoot>
-    <span class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-left tabular-nums">{{
-      formatTime(player.duration)
-    }}</span>
+        class="echo-slider echo-slider-progress relative flex items-center flex-1 min-w-0 h-4 group/progress"
+        :data-dragging="isDraggingSeek"
+        @update:model-value="handleSeek"
+        @pointerdown.capture="handleSeekStart"
+        @value-commit="handleSeekCommit"
+        @pointerup="handleSeekEnd"
+        @pointercancel="handleSeekCancel"
+        @pointerenter="handleProgressPointerEnter"
+        @pointermove="handleProgressPointerMove"
+        @pointerleave="handleProgressPointerLeave"
+      >
+        <SliderTrack class="echo-slider-track">
+          <div class="climax-mark-layer">
+            <template v-for="(mark, index) in player.climaxMarks" :key="`${mark.start}-${index}`">
+              <span
+                class="climax-tick"
+                :style="{ left: `calc(${(mark.start * 100).toFixed(3)}% - 1px)` }"
+              >
+              </span>
+              <span
+                v-if="mark.end > mark.start"
+                class="climax-tick"
+                :style="{ left: `calc(${(mark.end * 100).toFixed(3)}% - 1px)` }"
+              >
+              </span>
+            </template>
+          </div>
+          <SliderRange class="echo-slider-range">
+            <ProgressBusyOverlay v-if="isProgressBusy" />
+          </SliderRange>
+        </SliderTrack>
+        <SliderThumb
+          class="echo-slider-thumb"
+          :aria-label="progressAriaLabel"
+          :aria-valuetext="displayTime"
+        />
+      </SliderRoot>
+      <span
+        class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-left tabular-nums"
+        >{{ formatTime(player.duration) }}</span
+      >
+    </template>
+    <!-- hover 预览：时间 + 命中的歌词行 -->
+    <ProgressPreviewTooltip
+      :visible="isProgressPreviewVisible && !player.isLiveStream"
+      :anchor="progressPreviewAnchor"
+      :percent="progressPreviewPercent"
+      :pointer-x="progressPreviewPointerX"
+      :time="progressPreviewTime"
+      :duration="player.duration"
+    />
   </div>
 </template>
 

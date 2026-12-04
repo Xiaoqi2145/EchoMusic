@@ -336,6 +336,8 @@ test('real player-store init restores the transient queue before publishing meta
     './player/listenHistory': {
       createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
     },
+    // 本地历史按账号隔离：计时/结算读取当前账号键
+    '@/utils/userSession': { resolveAccountId: () => '0' },
     './player/device': { createDeviceManager: () => manager },
     './player/spatialAudioSupport': { createSpatialAudioSupport: () => manager },
     './player/progressStatus': { shouldShowPlaybackBuffering: () => false },
@@ -349,6 +351,21 @@ test('real player-store init restores the transient queue before publishing meta
       buildMediaMeta: (track) => ({ title: track.name }),
     },
     './playlist/helpers': { toRawSong: (track) => track },
+    '@/plugins/favorites': {
+      favoriteExtensionsRevision: { value: 0 },
+      resetPluginFavoriteExtensions: noop,
+      buildFavoriteViewEventKey: (track, view) => JSON.stringify([track ? track.id : '', view]),
+      resolveTrackFavoriteView: () => ({
+        available: true,
+        known: true,
+        favorite: false,
+        loading: false,
+        busy: false,
+        error: '',
+      }),
+      setPluginFavoriteCurrentTrack: noop,
+      setPluginFavoriteNoticeHandler: noop,
+    },
   };
   const { usePlayerStore } = compile('../src/renderer/stores/player.ts', mocks, {
     electron: {

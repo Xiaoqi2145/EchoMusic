@@ -36,6 +36,12 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
   const controls = {
     player: vue.reactive({ playMode: 'sequential' }),
     isFavorite: vue.ref(false),
+    favoriteAvailable: vue.ref(true),
+    favoriteKnown: vue.ref(true),
+    favoriteLoading: vue.ref(false),
+    favoriteBusy: vue.ref(false),
+    favoriteError: vue.ref(''),
+    favoriteText: vue.ref('收藏'),
     toggleFavorite: () => {
       controls.isFavorite.value = !controls.isFavorite.value;
     },
@@ -49,6 +55,8 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
   };
   controls.settingStore = settings;
   controls.desktopLyricStore = { settings: { enabled: false } };
+  // favoriteText 跟随收藏态，与真实 composable 的派生文案保持一致
+  controls.favoriteText = vue.computed(() => (controls.isFavorite.value ? '取消收藏' : '收藏'));
   const component = evaluate(surface === 'main' ? mainSource : source, {
     vue: { ...vue, useSlots: () => slots, onMounted() {}, onUnmounted() {} },
     'vue-router': { useRouter: () => ({}) },
@@ -63,7 +71,34 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
     '@/plugins/playerbar': { playerbarItems: vue.ref([]) },
     '@/layouts/playerBarActions': actions,
     '@/composables/usePlayerControls': { usePlayerControls: () => controls },
-    '@/composables/useDeferredSeek': { useDeferredSeek: () => ({}) },
+    '@/composables/useDeferredSeek': {
+      useDeferredSeek: () => ({
+        pendingSeekTime: vue.ref(null),
+        isDragging: vue.ref(false),
+        progressValue: vue.ref([0]),
+        handleStart() {},
+        handleValueUpdate() {},
+        handleCommit() {},
+        handleEnd() {},
+        handleCancel() {},
+      }),
+    },
+    '@/composables/useProgressPreview': {
+      // 悬停预览只在模板里消费，fixture 不渲染模板，给最小可用桩即可
+      useProgressPreview: () => ({
+        anchorEl: vue.ref(null),
+        hoverClientX: vue.ref(null),
+        visible: vue.ref(false),
+        previewTime: vue.ref(0),
+        previewPercent: vue.ref(0),
+        handlePointerEnter() {},
+        handlePointerMove() {},
+        handlePointerLeave() {},
+      }),
+    },
+    '@/components/player/ProgressPreviewTooltip': {
+      default: { name: 'ProgressPreviewTooltipStub', render: () => null },
+    },
     '@/composables/usePlaybackProgressStatus': { usePlaybackProgressStatus: () => ({}) },
     '@/utils/kugouVerification': { kugouVerificationState: verification },
   }).default;

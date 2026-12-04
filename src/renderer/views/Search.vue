@@ -335,7 +335,14 @@ const applyPaginationState = (
 };
 
 const fetchSearchPage = async (keywords: string, type: SearchTabType, page = 1) => {
-  const response = await search(keywords, type, page, SEARCH_PAGE_SIZE);
+  // 单曲页取服务端命中标记：仅专辑列与副标题色块高亮，标题/歌手按产品要求只显示纯文本。
+  const response = await search(
+    keywords,
+    type,
+    page,
+    SEARCH_PAGE_SIZE,
+    type === 'song' ? { tag: 'em' } : undefined,
+  );
   const lists = extractSearchLists(response);
   const total = extractSearchTotal(response);
   return { lists, total };
@@ -573,7 +580,7 @@ onBeforeUnmount(() => {
         :lyric-column="activeSearchType === 'lyric'"
       />
 
-      <div v-else-if="searchErrors[activeSearchType]" class="search-placeholder px-10" role="alert">
+      <div v-else-if="searchErrors[activeSearchType]" class="search-placeholder px-6" role="alert">
         <p>{{ searchErrors[activeSearchType] }}</p>
         <Button
           variant="secondary"
@@ -583,7 +590,7 @@ onBeforeUnmount(() => {
         >
       </div>
 
-      <div v-else class="px-10 pt-4">
+      <div v-else class="px-6 pt-4">
         <div v-if="activeTabIndex === 0" class="motion-content-enter">
           <SearchSongResultsPanel
             ref="songResultsPanelRef"

@@ -1,4 +1,5 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../src/shared/searchHighlight.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -41,6 +42,7 @@ const discoverActions = compile('../src/renderer/stores/playlist/discoverActions
 });
 const helpers = compile('../src/renderer/stores/playlist/helpers.ts', {
   '../../../shared/embeddedMetadata': embeddedTags,
+  '../../../shared/searchHighlight': searchHighlight,
   vue,
   '@/utils/song': songUtils,
   './constants': constants,
@@ -72,6 +74,8 @@ const personalFmActions = compile('../src/renderer/stores/playlist/personalFmAct
 const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {
   pinia,
   vue,
+  '@/stores/user': { useUserStore: () => ({ isLoggedIn: false, accountRevision: 0, info: null }) },
+  '@/utils/userSession': userSession,
   './constants': constants,
   './helpers': helpers,
   './queueActions': queueActions,
@@ -340,4 +344,22 @@ test('round14: actual Pinia cold FM creation shares startup and commits the regi
     resolve([]);
     fetchPersonalFm = async () => [];
   }
+});
+
+test('opening or switching a queue records per-account usage and persists it with queue meta', () => {
+  const { store, writes } = setup();
+  store.setPlaybackQueueWithOptions([song('a')], 0, {
+    queueId: 'queue:playlist:1',
+    type: 'playlist',
+    title: '歌单',
+  });
+  const queue = store.getQueueById('queue:playlist:1');
+  // 匿名账号（"0"）在打开队列时即获得一条使用记录
+  const firstUsage = queue.usageByAccount?.['0'];
+  assert.ok(firstUsage > 0);
+  store.setActiveQueue('queue:playlist:1');
+  assert.ok(queue.usageByAccount['0'] > firstUsage);
+  // 使用记录随队列 meta 一起落库，供“最近常听”按账号过滤
+  const metaWrite = writes.filter((w) => w.method === 'updatePlaybackQueueMeta').at(-1);
+  assert.equal(metaWrite.args.queue.usageByAccount['0'], queue.usageByAccount['0']);
 });
