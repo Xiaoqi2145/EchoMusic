@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as vue from 'vue';
 import { toRecord } from '../src/shared/object.ts';
+import * as songMove from '../src/renderer/utils/playlistSongMove.ts';
+import * as userSession from '../src/renderer/utils/userSession.ts';
 import {
   orderByPlaylistPosition,
   orderByCollectTime,
@@ -37,6 +40,112 @@ const page = (rows, count = rows.length, version = 7, key = 'list_ver') => ({
   data: { info: rows, count, [key]: version },
 });
 const ids = (snapshot) => snapshot.items.filter((item) => !item.hidden).map((item) => item.id);
+
+test('group moves preserve playlist order and use the original insertion gap', () => {
+  const songs = ['A', 'B', 'C', 'D', 'E', 'F'];
+  const picked = new Set(['E', 'B']);
+  assert.deepEqual(songMove.moveSongsAtGap(songs, picked, 6), ['A', 'C', 'D', 'F', 'B', 'E']);
+  assert.deepEqual(songMove.moveSongsAtGap(songs, picked, 0), ['B', 'E', 'A', 'C', 'D', 'F']);
+  assert.equal(songMove.moveSongsAtGap(songs, new Set(['C', 'D']), 3), songs);
+  assert.deepEqual(songMove.mergePlaylistSongOrder(['1', '2', '3'], ['1', '3'], ['3', '1']), [
+    '3',
+    '2',
+    '1',
+  ]);
+  assert.throws(() => songMove.mergePlaylistSongOrder(['3', '1'], ['1', '3'], ['3', '1']), /云端/);
+});
+
+test('inline sorting coalesces pending drags and checks an uncertain write before sending again', async () => {
+  const draftsSource = transformSync(
+    readFileSync(
+      new URL('../src/renderer/composables/usePlaylistSongOrdering.ts', import.meta.url),
+      'utf8',
+    ),
+    { loader: 'ts', format: 'cjs' },
+  ).code;
+  let cloudIds = [1, 9, 2, 3, 4];
+  let version = 7;
+  let releaseFirstWrite;
+  const firstWrite = new Promise((resolve) => {
+    releaseFirstWrite = resolve;
+  });
+  let startFirstWrite;
+  const firstWriteStarted = new Promise((resolve) => {
+    startFirstWrite = resolve;
+  });
+  const writes = [];
+  const api = setup({
+    getPlaylistTracksNew: async (_listId, _page, pageSize) =>
+      page(
+        cloudIds
+          .slice(0, pageSize)
+          .map((fileid) => ({ fileid, name: fileid === 9 ? '未知歌曲' : `Song ${fileid}` })),
+        cloudIds.length,
+        version,
+      ),
+    savePlaylistTrackOrder: async (_listId, sentVersion, payload) => {
+      assert.equal(sentVersion, version);
+      writes.push(payload);
+      if (writes.length === 1) {
+        startFirstWrite();
+        await firstWrite;
+      }
+      cloudIds = payload.split(',').map((pair) => Number(pair.split('|')[0]));
+      version++;
+      if (writes.length === 1) throw Error('network response lost after write');
+      return { status: 1 };
+    },
+  });
+  const user = vue.reactive({ isLoggedIn: true, accountRevision: 1, info: { userid: 1 } });
+  const refreshed = [];
+  const mocks = {
+    vue,
+    '@/services/playlistOrdering': api,
+    '@/stores/playlist': {
+      usePlaylistStore: () => ({
+        forgetPlaylistSongs() {},
+        markPlaylistContentChanged: (id) => refreshed.push(id),
+      }),
+    },
+    '@/stores/toast': { useToastStore: () => ({}) },
+    '@/stores/user': { useUserStore: () => user },
+    '@/utils/playlistSongMove': songMove,
+    '@/utils/userSession': userSession,
+  };
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', draftsSource)(
+    (key) => mocks[key],
+    module,
+    module.exports,
+  );
+  const songs = vue.shallowRef([1, 2, 3, 4].map((fileId) => ({ fileId })));
+  const [a, b, c, d] = songs.value;
+  const scope = vue.effectScope();
+  try {
+    const ordering = scope.run(() =>
+      module.exports.usePlaylistSongOrdering(
+        () => songs.value,
+        () => trackTarget,
+      ),
+    );
+    ordering.reorder([b, c, d, a]);
+    await firstWriteStarted;
+    ordering.reorder([c, d, a, b]);
+    ordering.reorder([d, a, b, c]);
+    assert.deepEqual(ordering.orderedSongs.value, [d, a, b, c]);
+    releaseFirstWrite();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, ['2|0,9|1,3|2,4|3,1|4', '4|0,9|1,1|2,2|3,3|4']);
+    assert.deepEqual(refreshed, [trackTarget.listid]);
+    assert.equal(ordering.draft.value.status, 'saved');
+    songs.value = [d, a, b, c];
+    await vue.nextTick();
+    assert.equal(ordering.draft.value, undefined);
+  } finally {
+    releaseFirstWrite();
+    scope.stop();
+  }
+});
 
 test('new endpoint uses listid for every page and version preflight before saving', async () => {
   const rows = Array.from({ length: 306 }, (_, index) => ({

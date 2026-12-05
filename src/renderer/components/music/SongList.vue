@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch, shallowRef } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch, shallowRef } from 'vue';
 import { useRouter } from 'vue-router';
 import type { Song } from '@/models/song';
 import type { SetPlaybackQueueOptions } from '@/stores/playlist';
@@ -26,6 +26,9 @@ import AddToPlaylistDialog from '@/components/music/AddToPlaylistDialog.vue';
 import { useUserStore } from '@/stores/user';
 import { useScrollContainer } from '@/composables/usePageScroll';
 import { useVirtualList } from '@/composables/useVirtualList';
+import { useSongListDrag } from '@/composables/useSongListDrag';
+import { captureUserSession, userSessionSources } from '@/utils/userSession';
+import { moveSongsAtGap } from '@/utils/playlistSongMove';
 import { songContextMenuExtensions } from './songContextMenuExtensions';
 import { copyShareTarget, createSongShareTarget } from '@/utils/share';
 
@@ -60,6 +63,9 @@ interface Props {
   removingKeys?: Set<string>;
   loadingRowCount?: number;
   contextMenuItems?: SongListContextMenuItem[];
+  songDragScope?: string;
+  songDragPlaylistId?: number;
+  reorderSongs?: (songs: readonly Song[]) => void;
 }
 
 interface SongListContextMenuItem {
@@ -492,6 +498,158 @@ onBeforeUnmount(() => {
 // ── 单例右键菜单 ──
 
 const userStore = useUserStore();
+const dragEnabled = computed(() =>
+  Boolean(props.songDragScope && props.active && userStore.isLoggedIn),
+);
+const selectionMode = ref(false);
+const selectedSongIds = shallowRef<ReadonlySet<string>>(new Set());
+let selectionAnchor: string | null = null;
+let selectionClick = false;
+const listRoot = ref<HTMLElement | null>(null);
+const dragSurface = ref<HTMLElement | null>(null);
+watch(
+  [listRoot, dragSurface, dragEnabled],
+  ([root, surface, enabled]) => {
+    containerRef.value = (enabled && surface) || root;
+  },
+  { flush: 'post' },
+);
+
+function clearSongSelection() {
+  selectionMode.value = false;
+  selectedSongIds.value = new Set();
+  selectionAnchor = null;
+}
+
+function selectSong(song: Song, range = false) {
+  const id = getSongIdText(song);
+  const selected = new Set(selectedSongIds.value);
+  const anchorIndex =
+    selectionAnchor === null ? undefined : filteredSongIndexMap.value.get(selectionAnchor);
+  const clickedIndex = filteredSongIndexMap.value.get(id);
+  if (range && anchorIndex !== undefined && clickedIndex !== undefined) {
+    const first = Math.min(anchorIndex, clickedIndex);
+    const last = Math.max(anchorIndex, clickedIndex);
+    for (const item of filteredSongsRef.value.slice(first, last + 1))
+      selected.add(getSongIdText(item));
+  } else {
+    if (selected.has(id)) selected.delete(id);
+    else selected.add(id);
+    selectionAnchor = id;
+  }
+  if (selected.size) {
+    selectedSongIds.value = selected;
+    selectionMode.value = true;
+  } else {
+    clearSongSelection();
+  }
+}
+
+function handleSongSelection(event: MouseEvent, song: Song) {
+  if (!dragEnabled.value) return;
+  if (event.detail < 2) selectionClick = false;
+  const target = event.target as Element;
+  if (target.closest('[data-song-selection-control]')) return;
+  const modifier = event.ctrlKey || event.metaKey || event.shiftKey;
+  if (!modifier && (!selectionMode.value || target.closest('button, a, input, [role="button"]')))
+    return;
+  event.preventDefault();
+  event.stopPropagation();
+  selectionClick = true;
+  if (modifier || event.detail < 2) selectSong(song, event.shiftKey);
+}
+
+function blockSelectionDoubleClick(event: MouseEvent) {
+  if (
+    !dragEnabled.value ||
+    !(selectionClick || selectionMode.value || event.ctrlKey || event.metaKey || event.shiftKey)
+  )
+    return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+async function addDraggedSongs(playlistId: string, songs: readonly Song[]) {
+  const isCurrent = captureUserSession(userStore);
+  const target = playlistStore
+    .getCreatedPlaylists(userStore.info?.userid)
+    .find((playlist) => String(Number(playlist.listid ?? playlist.id)) === playlistId);
+  if (!target || playlistId === String(props.songDragPlaylistId)) return;
+  try {
+    const { successCount, failedCount } = await playlistStore.addSongsToPlaylist(
+      playlistId,
+      [...songs].reverse(),
+      undefined,
+      { checkDuplicates: true, isCurrent },
+    );
+    if (!isCurrent()) return;
+    if (failedCount) {
+      toastStore.warning(`「${target.name}」已添加 ${successCount} 首，${failedCount} 首失败`);
+    } else if (successCount) {
+      toastStore.success(`已添加 ${successCount} 首到「${target.name}」`);
+    } else {
+      toastStore.info(`所选歌曲已在「${target.name}」中`);
+    }
+  } catch {
+    if (isCurrent()) toastStore.actionFailed('添加到歌单');
+  }
+}
+
+const {
+  start: startSongDrag,
+  cancel: cancelSongDrag,
+  preview: dragPreview,
+  gap: dropGap,
+} = useSongListDrag({
+  surface: dragSurface,
+  scrollContainer: scrollContainerRef,
+  stickyOffset: getStickyOffset,
+  itemHeight,
+  songs: () => filteredSongsRef.value,
+  source: () => String(props.songDragPlaylistId ?? ''),
+  enabled: () => dragEnabled.value,
+  canReorder: () => Boolean(props.reorderSongs),
+  onDrop(target, songs) {
+    if ('playlistId' in target) {
+      void addDraggedSongs(target.playlistId, songs);
+      return;
+    }
+    const ids = new Set(songs.map(getSongIdText));
+    const current = filteredSongsRef.value;
+    const moving = new Set(current.filter((song) => ids.has(getSongIdText(song))));
+    if (moving.size !== ids.size) return;
+    const next = moveSongsAtGap(current, moving, target.gap);
+    if (next !== current) props.reorderSongs?.(next);
+  },
+});
+
+function grabSong(event: PointerEvent, song: Song) {
+  if (!dragEnabled.value || event.pointerType === 'touch') return;
+  if ((event.target as Element).closest('button, a, input, [role="button"]')) return;
+  startSongDrag(event, () => {
+    closeContextMenu();
+    return selectedSongIds.value.has(getSongIdText(song))
+      ? filteredSongsRef.value.filter((item) => selectedSongIds.value.has(getSongIdText(item)))
+      : [song];
+  });
+}
+
+watch(
+  [() => props.songDragScope, () => props.searchQuery, ...userSessionSources(userStore)],
+  () => {
+    clearSongSelection();
+    cancelSongDrag();
+  },
+  { flush: 'sync' },
+);
+watch(filteredSongIndexMap, (indices) => {
+  if (!selectedSongIds.value.size) return;
+  const remaining = [...selectedSongIds.value].filter((id) => indices.has(id));
+  if (!remaining.length) clearSongSelection();
+  else if (remaining.length !== selectedSongIds.value.size)
+    selectedSongIds.value = new Set(remaining);
+});
+onDeactivated(clearSongSelection);
 const contextMenuOpen = ref(false);
 const contextMenuTarget = ref<Song | null>(null);
 const contextMenuTargetId = ref<string | null>(null);
@@ -884,9 +1042,15 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
 </script>
 
 <template>
-  <div ref="containerRef" class="song-list-container" @contextmenu="handleContextMenu">
+  <div ref="listRoot" class="song-list-container" @contextmenu="handleContextMenu">
+    <div v-if="dragEnabled && filteredSongsRef.length" class="song-selection-toolbar">
+      <span v-if="selectionMode" aria-live="polite">已选 {{ selectedSongIds.size }} 首</span>
+      <button v-if="selectionMode" type="button" @click="clearSongSelection">退出多选</button>
+      <button v-else type="button" @click="selectionMode = true">多选</button>
+    </div>
     <div
       v-if="!props.loading && filteredSongsRef.length > 0"
+      ref="dragSurface"
       :style="wrapperStyle"
       class="song-list-inner"
       :class="{ 'motion-content-enter': props.active }"
@@ -904,20 +1068,41 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
           :class="{
             'is-active': entry.isActive,
             'is-context-target': contextMenuOpen && contextMenuTargetId === entry.idText,
+            'is-song-selected': selectedSongIds.has(entry.idText),
+            'is-song-draggable': dragEnabled,
             'is-leaving':
               (promotedKey != null && entry.data.historyKey === promotedKey) ||
               (entry.data.historyKey && removingKeys?.has(entry.data.historyKey)),
           }"
           :data-song-row="true"
           :data-song-id="entry.idText"
+          @click.capture="handleSongSelection($event, entry.data)"
+          @dblclick.capture="blockSelectionDoubleClick"
+          @pointerdown="grabSong($event, entry.data)"
+          @dragstart="dragEnabled && $event.preventDefault()"
         >
           <div
             class="song-list-row-inner grid items-center w-full h-full"
             :class="props.rowPaddingClass"
             :style="{ gridTemplateColumns: rowGridTemplate }"
           >
-            <div v-if="showIndex" class="flex items-center justify-start pl-2">
-              <div class="relative w-4 h-4">
+            <div
+              v-if="showIndex"
+              class="flex items-center justify-start"
+              :class="{ 'pl-2': !selectionMode }"
+            >
+              <div v-if="dragEnabled && selectionMode" class="song-selection-index">
+                <input
+                  type="checkbox"
+                  data-song-selection-control
+                  class="song-selection-checkbox"
+                  :aria-label="`选择 ${entry.data.title}`"
+                  :checked="selectedSongIds.has(entry.idText)"
+                  @click.stop="selectSong(entry.data, $event.shiftKey)"
+                />
+                <span data-song-row-number>{{ entry.index + 1 }}</span>
+              </div>
+              <div v-else class="relative w-4 h-4">
                 <template v-if="entry.isActive">
                   <div
                     v-show="isPlaying"
@@ -998,7 +1183,28 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
           </div>
         </div>
       </div>
+      <div
+        v-if="dropGap !== null"
+        class="song-drop-line"
+        :style="{ top: `${dropGap * itemHeight}px` }"
+        aria-hidden="true"
+      />
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="dragPreview"
+        class="song-drag-preview"
+        :style="{ left: `${dragPreview.x + 14}px`, top: `${dragPreview.y + 14}px` }"
+        aria-hidden="true"
+      >
+        {{
+          dragPreview.songs.length === 1
+            ? dragPreview.songs[0]?.title
+            : `${dragPreview.songs.length} 首歌曲`
+        }}
+      </div>
+    </Teleport>
 
     <SongListSkeletonRows
       v-if="props.loading"
@@ -1166,6 +1372,74 @@ defineExpose({ scrollToActive, filteredCount: computed(() => filteredSongsRef.va
 
 .song-list-row.is-context-target {
   background: var(--row-active-bg);
+}
+
+.song-list-row.is-song-selected {
+  background: var(--row-selected-bg);
+  box-shadow: inset 2px 0 var(--color-primary);
+}
+
+.song-selection-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 12px;
+  min-height: 30px;
+  padding-inline: 8px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.song-selection-toolbar button:hover {
+  color: var(--color-primary-text);
+}
+
+.song-selection-checkbox {
+  width: 12px;
+  height: 12px;
+  accent-color: var(--color-primary);
+  cursor: pointer;
+}
+
+.song-selection-index {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 2px;
+  color: var(--color-text-secondary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.song-list-row.is-song-draggable {
+  cursor: grab;
+}
+
+.song-drop-line {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 0;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: 2px;
+  background: var(--color-primary);
+  pointer-events: none;
+}
+
+.song-drag-preview {
+  position: fixed;
+  z-index: 1000;
+  max-width: min(320px, 50vw);
+  overflow: hidden;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--color-bg-main);
+  color: var(--color-text-main);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 18%);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .song-list-row :deep(.song-card),

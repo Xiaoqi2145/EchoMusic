@@ -19,6 +19,7 @@ import Tooltip from '@/components/ui/Tooltip.vue';
 import ImportPlaylistDialog from '@/components/music/ImportPlaylistDialog.vue';
 import PlaylistOrderDialog from '@/components/music/PlaylistOrderDialog.vue';
 import type { PlaylistOrderTarget } from '@/services/playlistOrdering';
+import { songPlaylistDropTarget } from '@/composables/useSongListDrag';
 import SidebarLayoutEditor from './SidebarLayoutEditor.vue';
 import SidebarShortcuts from './SidebarShortcuts.vue';
 import SidebarAccountPopover from './SidebarAccountPopover.vue';
@@ -428,6 +429,19 @@ const isOwnerPlaylist = (playlist: PlaylistMeta): boolean => {
   return ownerId !== '' && userId !== '' && ownerId === userId;
 };
 
+const songDropPlaylistId = (playlist: PlaylistMeta) => {
+  const listId = Number(playlist.listid ?? playlist.id);
+  return playlist.source !== 2 &&
+    isOwnerPlaylist(playlist) &&
+    Number.isSafeInteger(listId) &&
+    listId > 0
+    ? String(listId)
+    : undefined;
+};
+
+const isSongDropTarget = (playlist: PlaylistMeta) =>
+  songPlaylistDropTarget.value === songDropPlaylistId(playlist);
+
 const isDefaultPlaylist = (playlist: PlaylistMeta): boolean => {
   return playlist.source !== 2 && playlist.type === 0 && playlist.isDefault === true;
 };
@@ -824,7 +838,7 @@ watch(
         <Scrollbar
           class="sidebar-content no-drag"
           :scrollbar-inset="3"
-          :content-props="{ class: 'sidebar-rail-scroll-content' }"
+          :content-props="{ class: 'sidebar-rail-scroll-content', 'data-song-drop-sidebar': '' }"
         >
           <SidebarShortcuts collapsed />
           <div v-if="visibleRailMenuGroups.length > 0" class="sidebar-rail-nav">
@@ -916,7 +930,14 @@ watch(
                   :key="playlist.listid || playlist.id"
                   type="button"
                   :aria-label="playlist.name || '歌单'"
-                  :class="['sidebar-rail-cover-btn', isActivePlaylist(playlist) ? 'is-active' : '']"
+                  :class="[
+                    'sidebar-rail-cover-btn',
+                    {
+                      'is-active': isActivePlaylist(playlist),
+                      'is-song-drop-target': isSongDropTarget(playlist),
+                    },
+                  ]"
+                  :data-song-drop-playlist="songDropPlaylistId(playlist)"
                   @click="navigateToPlaylist(playlist)"
                 >
                   <Cover
@@ -988,7 +1009,11 @@ watch(
           </div>
         </div>
 
-        <Scrollbar class="sidebar-content no-drag" :scrollbar-inset="3">
+        <Scrollbar
+          class="sidebar-content no-drag"
+          :scrollbar-inset="3"
+          :content-props="{ 'data-song-drop-sidebar': '' }"
+        >
           <SidebarShortcuts />
           <div v-if="allMenuGroups.length" class="sidebar-menu-groups">
             <div v-for="group in allMenuGroups" :key="group.id" class="mb-1.5 last:mb-0">
@@ -1201,11 +1226,13 @@ watch(
               <div
                 v-for="playlist in visibleCreatedPinnedPlaylists"
                 :key="playlist.listid || playlist.id"
+                :data-song-drop-playlist="songDropPlaylistId(playlist)"
                 :class="[
                   'sidebar-library-item relative w-full flex items-center gap-3 px-3.5 py-1.5 rounded-xl group cursor-pointer active:scale-[0.98] transition-all',
                   isActivePlaylist(playlist)
                     ? 'is-active bg-primary/12 text-primary-text'
                     : 'text-text-main',
+                  { 'is-song-drop-target': isSongDropTarget(playlist) },
                 ]"
                 @click="navigateToPlaylist(playlist)"
               >
@@ -1238,11 +1265,13 @@ watch(
               <div
                 v-for="playlist in createdPlaylists.normal"
                 :key="playlist.listid || playlist.id"
+                :data-song-drop-playlist="songDropPlaylistId(playlist)"
                 :class="[
                   'sidebar-library-item relative w-full flex items-center gap-3 px-3.5 py-1.5 rounded-xl group cursor-pointer active:scale-[0.98] transition-all',
                   isActivePlaylist(playlist)
                     ? 'is-active bg-primary/12 text-primary-text'
                     : 'text-text-main',
+                  { 'is-song-drop-target': isSongDropTarget(playlist) },
                 ]"
                 @click="navigateToPlaylist(playlist)"
               >
@@ -1984,6 +2013,13 @@ watch(
   padding: 6px;
   border-radius: var(--radius-popover);
   min-width: 140px;
+}
+
+.sidebar-library-item.is-song-drop-target,
+.sidebar-rail-cover-btn.is-song-drop-target {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+  background: var(--color-primary-light);
 }
 
 .sidebar-sort-menu-list {

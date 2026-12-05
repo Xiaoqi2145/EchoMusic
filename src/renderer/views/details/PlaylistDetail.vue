@@ -28,11 +28,11 @@ import Dialog from '@/components/ui/Dialog.vue';
 import CommentComposer from '@/components/music/CommentComposer.vue';
 import CommentList from '@/components/music/CommentList.vue';
 import BatchActionDrawer from '@/components/music/BatchActionDrawer.vue';
-import PlaylistOrderDialog from '@/components/music/PlaylistOrderDialog.vue';
 import PlaylistEditDialog from '@/components/music/PlaylistEditDialog.vue';
 import { canEditPlaylist } from '@/services/playlistEditing';
 import { completeSongMetadata } from '@/services/songMetadata';
 import type { PlaylistOrderTarget } from '@/services/playlistOrdering';
+import { usePlaylistSongOrdering } from '@/composables/usePlaylistSongOrdering';
 import type { Song } from '@/models/song';
 import { formatDate } from '@/utils/format';
 import { useUserStore } from '@/stores/user';
@@ -78,6 +78,7 @@ const playlist = ref<PlaylistMeta | null>(null);
 // 使用 shallowRef 极大减少响应式开销
 const songs = shallowRef<Song[]>([]);
 const loadedSongCount = ref(0);
+const allPlaylistSongsLoaded = ref(false);
 
 const playlistFilteredInvalidCount = ref(0);
 const {
@@ -88,7 +89,6 @@ const {
 
 const showIntroDialog = ref(false);
 const showBatchDrawer = ref(false);
-const showPlaylistOrder = ref(false);
 const showPlaylistEdit = ref(false);
 
 // 搜索和定位逻辑
@@ -165,30 +165,32 @@ const handlePlaylistEdited = (updated: PlaylistMeta) => {
   };
 };
 
-const playlistOrderTarget = computed<PlaylistOrderTarget | null>(() => {
-  if (!isOwnerPlaylist.value || !userStore.isLoggedIn) return null;
-  // 只能使用当前账号的 listid，不能把公开歌单 ID 或原作者 listid 传给写接口。
-  const entry =
-    playlistStore.findPlaylistByIdentity(getPlaylistId()) ??
-    playlistStore.userPlaylists.find(
-      (item) => !!item.listCreateGid && item.listCreateGid === playlist.value?.listCreateGid,
-    );
-  if (!entry || entry.listCreateUserid !== userStore.info?.userid || entry.source === 2)
-    return null;
-  const listid = Number(entry.listid ?? entry.id);
-  return Number.isSafeInteger(listid) && listid > 0
-    ? {
-        kind: 'tracks',
-        listid,
-        queryId: resolvePlaylistTrackQueryId(getPlaylistId(), {
-          listid: entry.listid,
-          listCreateGid: entry.listCreateGid || entry.globalCollectionId,
-        }),
-        title: playlist.value?.name ?? '',
-      }
-    : null;
-});
-const handlePlaylistOrderSaved = () => {
+const playlistOrderTarget = computed<Extract<PlaylistOrderTarget, { kind: 'tracks' }> | null>(
+  () => {
+    if (!isOwnerPlaylist.value || !userStore.isLoggedIn) return null;
+    // 只能使用当前账号的 listid，不能把公开歌单 ID 或原作者 listid 传给写接口。
+    const entry =
+      playlistStore.findPlaylistByIdentity(getPlaylistId()) ??
+      playlistStore.userPlaylists.find(
+        (item) => !!item.listCreateGid && item.listCreateGid === playlist.value?.listCreateGid,
+      );
+    if (!entry || entry.listCreateUserid !== userStore.info?.userid || entry.source === 2)
+      return null;
+    const listid = Number(entry.listid ?? entry.id);
+    return Number.isSafeInteger(listid) && listid > 0
+      ? {
+          kind: 'tracks',
+          listid,
+          queryId: resolvePlaylistTrackQueryId(getPlaylistId(), {
+            listid: entry.listid,
+            listCreateGid: entry.listCreateGid || entry.globalCollectionId,
+          }),
+          title: playlist.value?.name ?? '',
+        }
+      : null;
+  },
+);
+const restorePlaylistOrder = () => {
   sortField.value = null;
   sortOrder.value = null;
   searchQuery.value = '';
@@ -501,6 +503,7 @@ const fetchData = async () => {
           if (!isCurrent()) return;
           updateFilteredCount();
           updateSongsFromLoader(allItems, true);
+          allPlaylistSongsLoaded.value = true;
           if (ownedListId !== null && coverPlaylistMeta.value) {
             const coverMeta = coverPlaylistMeta.value;
             const pages = Array.from(coverPages)
@@ -554,6 +557,7 @@ onActivated(() => {
 
 // id 变化时重置数据（仅同路由间切换，如歌单A→歌单B）
 onIdChange(() => {
+  allPlaylistSongsLoaded.value = false;
   playlist.value = null;
   songs.value = [];
   loadedSongCount.value = 0;
@@ -584,6 +588,7 @@ watch(
   playlistSessionSources,
   () => {
     songLoadGeneration++;
+    allPlaylistSongsLoaded.value = false;
     songLoader?.abort();
     songLoader = null;
     playlist.value = null;
@@ -839,9 +844,20 @@ const handleLocate = () => songListRef.value?.scrollToActive?.();
 
 const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
 
+const {
+  orderedSongs,
+  draft: orderDraft,
+  reorder: reorderPlaylistSongs,
+  retry: retryPlaylistOrder,
+  reload: reloadPlaylistOrder,
+} = usePlaylistSongOrdering(
+  () => songs.value,
+  () => playlistOrderTarget.value,
+);
+const usingPlaylistOrder = computed(() => !searchQuery.value.trim() && !sortField.value);
 const sortedSongs = computed(() =>
-  sortSongs(songs.value, sortField.value, sortOrder.value, {
-    indexSource: songs.value,
+  sortSongs(orderedSongs.value, sortField.value, sortOrder.value, {
+    indexSource: orderedSongs.value,
   }),
 );
 const displayedSongs = computed(() => filterSongsByQuery(sortedSongs.value, searchQuery.value));
@@ -1015,13 +1031,37 @@ watch(
                   </TabsList>
 
                   <div v-if="activeTab === 'songs'" class="flex items-center gap-2">
+                    <span
+                      v-if="orderDraft?.status === 'saving' || orderDraft?.status === 'verifying'"
+                      class="text-xs text-text-secondary"
+                      role="status"
+                    >
+                      {{ orderDraft.status === 'saving' ? '保存顺序中…' : '确认顺序中…' }}
+                    </span>
+                    <Button
+                      v-else-if="orderDraft?.status === 'retry'"
+                      size="sm"
+                      variant="soft-secondary"
+                      :tooltip="orderDraft.error"
+                      @click="retryPlaylistOrder"
+                    >
+                      {{ orderDraft.pending ? '重新确认' : '重试保存' }}
+                    </Button>
+                    <Button
+                      v-else-if="orderDraft?.status === 'conflict'"
+                      size="sm"
+                      variant="soft-secondary"
+                      :tooltip="orderDraft.error"
+                      @click="reloadPlaylistOrder"
+                      >重新加载云端顺序</Button
+                    >
                     <Button
                       class="action-icon song-sort-btn"
-                      v-if="playlistOrderTarget"
+                      v-if="playlistOrderTarget && !usingPlaylistOrder"
                       variant="soft-secondary"
                       size="icon"
-                      tooltip="调整歌曲顺序"
-                      @click="showPlaylistOrder = true"
+                      tooltip="回到歌单原序"
+                      @click="restorePlaylistOrder"
                     >
                       <Icon :icon="iconArrowsSort" width="16" />
                     </Button>
@@ -1055,6 +1095,13 @@ watch(
               <SongList
                 ref="songListRef"
                 :songs="displayedSongs"
+                :songDragScope="getPlaylistId()"
+                :songDragPlaylistId="playlistOrderTarget?.listid"
+                :reorderSongs="
+                  playlistOrderTarget && allPlaylistSongsLoaded && usingPlaylistOrder
+                    ? reorderPlaylistSongs
+                    : undefined
+                "
                 :contextSongs="sortedSongs"
                 :loading="loading"
                 :active="activeTab === 'songs'"
@@ -1147,12 +1194,6 @@ watch(
     v-model:open="showPlaylistEdit"
     :target="editablePlaylist"
     @saved="handlePlaylistEdited"
-  />
-  <PlaylistOrderDialog
-    v-if="showPlaylistOrder && playlistOrderTarget"
-    v-model:open="showPlaylistOrder"
-    :target="playlistOrderTarget"
-    @saved="handlePlaylistOrderSaved"
   />
 </template>
 

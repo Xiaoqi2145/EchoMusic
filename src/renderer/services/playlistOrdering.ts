@@ -22,6 +22,9 @@ export interface PlaylistOrderSnapshot {
   items: PlaylistOrderItem[];
 }
 
+export class PlaylistOrderConflict extends Error {}
+export class PlaylistOrderWriteUncertain extends Error {}
+
 const integer = (value: unknown): number | null => {
   if (value === undefined || value === null || value === '') return null;
   const parsed = Number(value);
@@ -183,10 +186,13 @@ export async function persistPlaylistOrder(
     latest.version !== snapshot.version ||
     (latest.count !== null && latest.count !== snapshot.items.length)
   )
-    throw new Error('列表已在其他位置更新，请重新加载后排序');
-  const result =
+    throw new PlaylistOrderConflict('列表已在其他位置更新，请重新加载后排序');
+  const result = await (
     snapshot.target.kind === 'tracks'
-      ? await savePlaylistTrackOrder(snapshot.target.listid, snapshot.version, data)
-      : await savePlaylistOrder(snapshot.version, data);
+      ? savePlaylistTrackOrder(snapshot.target.listid, snapshot.version, data)
+      : savePlaylistOrder(snapshot.version, data)
+  ).catch((cause: unknown) => {
+    throw new PlaylistOrderWriteUncertain('排序提交结果待确认', { cause });
+  });
   if (Number(toRecord(result).status) !== 1) throw new Error('保存排序失败，请重新加载后重试');
 }

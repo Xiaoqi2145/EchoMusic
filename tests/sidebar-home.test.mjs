@@ -171,6 +171,7 @@ function component(path, deps, hookVue = vue, inlineTemplate = true) {
     new Proxy(
       {
         vue: hookVue,
+        '@/composables/useSongListDrag': { songPlaylistDropTarget: vue.shallowRef(null) },
         '@/utils/userIdentity': userIdentity,
         'vue-router': {
           useRouter: () => ({ push() {}, replace() {} }),

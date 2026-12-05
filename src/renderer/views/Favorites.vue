@@ -41,8 +41,8 @@ import SongListHeader, {
 import SongSearchInput from '@/components/music/SongSearchInput.vue';
 import ActionRow from '@/components/music/DetailPageActionRow.vue';
 import BatchActionDrawer from '@/components/music/BatchActionDrawer.vue';
-import PlaylistOrderDialog from '@/components/music/PlaylistOrderDialog.vue';
 import type { PlaylistOrderTarget } from '@/services/playlistOrdering';
+import { usePlaylistSongOrdering } from '@/composables/usePlaylistSongOrdering';
 import VirtualGrid from '@/components/ui/VirtualGrid.vue';
 import AlbumCard from '@/components/music/AlbumCard.vue';
 import ArtistCard from '@/components/music/ArtistCard.vue';
@@ -92,21 +92,23 @@ const showBatchDrawer = ref(false);
 const sortField = ref<SortField | null>(null);
 const sortOrder = ref<SortOrder>(null);
 const activeSongId = computed(() => playerStore.currentTrackId ?? undefined);
-const showPlaylistOrder = ref(false);
-const playlistOrderTarget = computed<PlaylistOrderTarget | null>(() => {
-  const liked = playlistStore.likedPlaylist;
-  if (!isLoggedIn.value || !liked || liked.listCreateUserid !== userStore.info?.userid) return null;
-  const listid = Number(liked.listid ?? liked.id);
-  return Number.isSafeInteger(listid) && listid > 0
-    ? {
-        kind: 'tracks',
-        listid,
-        queryId: playlistStore.likedPlaylistQueryId ?? liked.id,
-        title: liked.name,
-      }
-    : null;
-});
-const handlePlaylistOrderSaved = () => {
+const playlistOrderTarget = computed<Extract<PlaylistOrderTarget, { kind: 'tracks' }> | null>(
+  () => {
+    const liked = playlistStore.likedPlaylist;
+    if (!isLoggedIn.value || !liked || liked.listCreateUserid !== userStore.info?.userid)
+      return null;
+    const listid = Number(liked.listid ?? liked.id);
+    return Number.isSafeInteger(listid) && listid > 0
+      ? {
+          kind: 'tracks',
+          listid,
+          queryId: playlistStore.likedPlaylistQueryId ?? liked.id,
+          title: liked.name,
+        }
+      : null;
+  },
+);
+const restorePlaylistOrder = () => {
   sortField.value = null;
   sortOrder.value = null;
   searchQuery.value = '';
@@ -118,9 +120,20 @@ const favoriteCoverUrl = computed(() => {
   return cover || createThemedIconCoverUrl(themeStore.sourceColor, iconHeart);
 });
 
+const {
+  orderedSongs,
+  draft: orderDraft,
+  reorder: reorderPlaylistSongs,
+  retry: retryPlaylistOrder,
+  reload: reloadPlaylistOrder,
+} = usePlaylistSongOrdering(
+  () => songs.value,
+  () => playlistOrderTarget.value,
+);
+const usingPlaylistOrder = computed(() => !searchQuery.value.trim() && !sortField.value);
 const sortedSongs = computed(() => {
-  return sortSongs(songs.value, sortField.value, sortOrder.value, {
-    indexSource: songs.value,
+  return sortSongs(orderedSongs.value, sortField.value, sortOrder.value, {
+    indexSource: orderedSongs.value,
   });
 });
 const displayedSongs = computed(() => filterSongsByQuery(sortedSongs.value, searchQuery.value));
@@ -643,13 +656,37 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
 
                   <!-- 歌曲 tab 右侧操作 -->
                   <div v-if="activeTab === 'songs'" class="flex items-center gap-2">
+                    <span
+                      v-if="orderDraft?.status === 'saving' || orderDraft?.status === 'verifying'"
+                      class="text-xs text-text-secondary"
+                      role="status"
+                    >
+                      {{ orderDraft.status === 'saving' ? '保存顺序中…' : '确认顺序中…' }}
+                    </span>
+                    <Button
+                      v-else-if="orderDraft?.status === 'retry'"
+                      size="sm"
+                      variant="soft-secondary"
+                      :tooltip="orderDraft.error"
+                      @click="retryPlaylistOrder"
+                    >
+                      {{ orderDraft.pending ? '重新确认' : '重试保存' }}
+                    </Button>
+                    <Button
+                      v-else-if="orderDraft?.status === 'conflict'"
+                      size="sm"
+                      variant="soft-secondary"
+                      :tooltip="orderDraft.error"
+                      @click="reloadPlaylistOrder"
+                      >重新加载云端顺序</Button
+                    >
                     <Button
                       class="action-icon song-sort-btn"
-                      v-if="playlistOrderTarget"
+                      v-if="playlistOrderTarget && !usingPlaylistOrder"
                       variant="soft-secondary"
                       size="icon"
-                      tooltip="调整歌曲顺序"
-                      @click="showPlaylistOrder = true"
+                      tooltip="回到歌单原序"
+                      @click="restorePlaylistOrder"
                     >
                       <Icon :icon="iconArrowsSort" width="16" />
                     </Button>
@@ -697,6 +734,13 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
               <SongList
                 ref="songListRef"
                 :songs="displayedSongs"
+                songDragScope="favorites"
+                :songDragPlaylistId="playlistOrderTarget?.listid"
+                :reorderSongs="
+                  playlistOrderTarget && playlistStore.favoritesLoaded && usingPlaylistOrder
+                    ? reorderPlaylistSongs
+                    : undefined
+                "
                 :contextSongs="sortedSongs"
                 :loading="songListLoading"
                 :active="activeTab === 'songs'"
@@ -831,12 +875,6 @@ watchUserSession(userStore, ({ isLoggedIn: loggedIn }) => {
       </template>
     </div>
   </PageScrollContainer>
-  <PlaylistOrderDialog
-    v-if="showPlaylistOrder && playlistOrderTarget"
-    v-model:open="showPlaylistOrder"
-    :target="playlistOrderTarget"
-    @saved="handlePlaylistOrderSaved"
-  />
 </template>
 
 <style scoped>

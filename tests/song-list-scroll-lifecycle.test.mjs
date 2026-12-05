@@ -12,6 +12,17 @@ const listCode = transformSync(readFileSync('src/renderer/composables/useVirtual
   loader: 'ts',
   format: 'cjs',
 }).code;
+const dragCode = transformSync(
+  readFileSync('src/renderer/composables/useSongListDrag.ts', 'utf8'),
+  {
+    loader: 'ts',
+    format: 'cjs',
+  },
+).code;
+const sessionCode = transformSync(readFileSync('src/renderer/utils/userSession.ts', 'utf8'), {
+  loader: 'ts',
+  format: 'cjs',
+}).code;
 async function fixture() {
   const hooks = { mount: [], unmount: [], activate: [], deactivate: [] };
   const timers = new Map();
@@ -106,6 +117,8 @@ async function fixture() {
     return mod.exports;
   }
   deps['@/composables/useVirtualList'] = load(listCode);
+  deps['@/composables/useSongListDrag'] = load(dragCode);
+  deps['@/utils/userSession'] = load(sessionCode);
   const component = load(songCode).default;
   const props = vue.shallowReactive({
     songs: Array.from({ length: 100 }, (_, i) => ({

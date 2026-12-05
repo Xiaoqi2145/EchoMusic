@@ -245,6 +245,9 @@ function fixture(t, kind) {
     '@/composables/useRouteId': {
       useRouteId: () => ({ id, onIdChange: (fn) => routeCallbacks.push(fn) }),
     },
+    '@/composables/usePlaylistSongOrdering': {
+      usePlaylistSongOrdering: (readSongs) => ({ orderedSongs: vue.computed(readSongs) }),
+    },
     '@/composables/useRouteTabs': {
       useRouteTabs: () => ({ state: { tab }, isActive: active, select() {} }),
     },
